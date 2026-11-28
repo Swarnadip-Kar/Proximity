@@ -1129,3 +1129,20 @@ abstract final class ProxIdentity {
     Color(0xFF0E7C9E),
   ];
 }
+
+/// Camera capture overlay paints (feed-relative, brightness-independent).
+/// Defined here so the design-token guard tracks every raw hex color.
+abstract final class ProxCaptureTokens {
+  /// Idle guidance wheel chrome (cool blue).
+  static const Color wheelIdle = Color(0xFF5B8CFF);
+
+  /// Whisper scrim over the live camera feed (transparent -> 25% black).
+  static const LinearGradient captureScrim = LinearGradient(
+    begin: Alignment.topCenter,
+    end: Alignment.bottomCenter,
+    colors: [Color(0x00000000), Color(0x40000000)],
+  );
+
+  /// Flat dark pill behind capture prompt copy on bright feeds (45% black).
+  static const Color promptPillFill = Color(0x73000000);
+}

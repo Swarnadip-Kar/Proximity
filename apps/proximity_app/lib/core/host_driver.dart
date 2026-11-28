@@ -1134,7 +1134,9 @@ class RealHostDriver implements HostDriver {
     // on subsequent proofs).
     if (!reason.contains('unknown-pkS') &&
         !reason.contains('pin-mismatch') &&
-        !reason.contains('unverified-student-key')) return;
+        !reason.contains('unverified-student-key')) {
+      return;
+    }
     final now = DateTime.now().toUtc();
     final last = _lastUnknownPkSRefresh;
     if (last != null && now.difference(last) < unknownPkSRefreshThrottle) {

@@ -133,7 +133,6 @@ class VerifyWorker {
   Isolate? _iso;
   SendPort? _port;
   Future<void>? _starting;
-  Completer<void>? _ready;
   int _nextId = 0;
   final Map<int, Completer<Map<String, Object?>>> _pending = {};
   bool _dead = false;
@@ -147,7 +146,6 @@ class VerifyWorker {
     final running = _starting;
     if (running != null) return running;
     final ready = Completer<void>();
-    _ready = ready;
     _starting = _start(ready);
     return _starting!.whenComplete(() => _starting = null);
   }

@@ -381,7 +381,7 @@ class CaptureOverlay extends StatefulWidget {
   /// the bands/markers rest blue and transition to the green signal tone
   /// on alignment. The track itself stays white-translucent so the video
   /// keeps priority.
-  static const Color wheelIdle = Color(0xFF5B8CFF);
+  static const Color wheelIdle = ProxCaptureTokens.wheelIdle;
 
   /// Comet tail paint slices (paint-only, zero layout effect).
   static const int cometSlices = 8;
@@ -406,11 +406,7 @@ class CaptureOverlay extends StatefulWidget {
 /// everywhere else the sensor pixels show through untouched. The theme
 /// scrim (up to 72%) dulled the preview; capture uses this instead on
 /// both flows. Pure paint, no blur, no filter — zero effect on capture.
-const captureScrim = LinearGradient(
-  begin: Alignment.topCenter,
-  end: Alignment.bottomCenter,
-  colors: [Color(0x00000000), Color(0x40000000)],
-);
+const captureScrim = ProxCaptureTokens.captureScrim;
 
 class _CaptureOverlayState extends State<CaptureOverlay> {
   Timer? _pulse;
@@ -951,7 +947,7 @@ class _CaptureOverlayPainter extends CustomPainter {
     if (promptPill.isEmpty) return;
     canvas.drawRRect(
       RRect.fromRectAndRadius(promptPill, const Radius.circular(16)),
-      Paint()..color = const Color(0x73000000),
+      Paint()..color = ProxCaptureTokens.promptPillFill,
     );
   }
 }
