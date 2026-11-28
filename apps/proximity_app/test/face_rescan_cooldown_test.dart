@@ -7,10 +7,13 @@
 //   template); first enrollment never gated; started-but-unsaved rescans
 //   never stamp; failed saves never stamp.
 import 'package:flutter_test/flutter_test.dart';
+import 'package:proximity_app/core/sync/device_hardware_id.dart';
+
 import 'package:proximity_app/core/auth.dart';
 import 'package:proximity_app/core/cloud_sync.dart';
 import 'package:proximity_app/core/device_store.dart';
 import 'package:proximity_app/core/enrollment.dart';
+import 'package:proximity_app/core/security/user_presence.dart';
 import 'package:proximity_app/features/face_identity/device_key.dart';
 import 'package:proximity_app/features/face_identity/face_verifier.dart';
 import 'package:proximity_app/features/face_identity/liveness_gate.dart';
@@ -24,6 +27,7 @@ EnrollmentController _ctl(FakeAuthService auth, InMemoryDeviceStore store) =>
       store: store,
       verifier: FakeFaceVerifier(),
       deviceKey: FakeDeviceKey(),
+      presenceGate: FakePresenceGate(),
       // enrollFace measures liveness: scripted pass (liveness itself is
       // pinned in enroll_liveness_gate_test.dart).
       livenessGate: FakeLivenessGate(),
@@ -71,6 +75,15 @@ Future<void> _overwriteStamp(
 }
 
 void main() {
+  // Hardware id has no native side in tests (and its channel deadlines
+  // freeze under FakeAsync): never touch the real reader here.
+  setUp(() {
+    HardwareDeviceIds.source = () async => '';
+  });
+  tearDown(() {
+    HardwareDeviceIds.source = getStableHardwareDeviceId;
+  });
+
   group('kFaceRescanCooldown constant', () {
     test('is 30 days, same duration but a separate rule', () {
       expect(kFaceRescanCooldown, const Duration(days: 30));
@@ -209,6 +222,52 @@ void main() {
       expect(await ctl.faceRescanBlockedUntil(), eligible);
     });
 
+    test('stale pipeline bypasses the cooldown and re-stamps', () async {
+      // Forced migration: enrolled under an old face pipeline, stamped
+      // recently (5 days ago), now saving under the current pipeline.
+      // The old template is incomparable — refusing would strand the user
+      // with an unusable face and no legal path forward.
+      final auth = FakeAuthService(_b);
+      final store = InMemoryDeviceStore();
+      final oldCtl = EnrollmentController(
+        auth: auth,
+        store: store,
+        verifier:
+            FakeFaceVerifier(version: 'face_verification/0.0.0+deadbeef'),
+        deviceKey: FakeDeviceKey(),
+        presenceGate: FakePresenceGate(),
+        livenessGate: FakeLivenessGate(),
+      );
+      await oldCtl.signIn();
+      oldCtl.setRoll('B-ROLL');
+      await oldCtl.generateKey();
+      await oldCtl.enrollFace(_stills);
+      expect(await oldCtl.upload(), isNotNull);
+
+      final nowMs = DateTime.now().toUtc().millisecondsSinceEpoch;
+      await _overwriteStamp(store, nowMs - 5 * 24 * 60 * 60 * 1000);
+
+      // Fresh draft on the current pipeline (restart shape): restore
+      // keeps the key, drops the stale face, lands on capture.
+      final ctl = _ctl(auth, store);
+      await ctl.signIn();
+      await ctl.restartFace();
+      await ctl.enrollFace(_stills);
+      expect(ctl.state.phase, EnrollPhase.faceDone);
+
+      final before = DateTime.now().toUtc().millisecondsSinceEpoch;
+      expect(await ctl.upload(), isNotNull);
+      final after = DateTime.now().toUtc().millisecondsSinceEpoch;
+      final saved = (await store.readEnrollment())!;
+      expect(saved.verifierVer, kFaceVerifierVer);
+      expect(
+          saved.lastFaceRescanAtMillis >= before &&
+              saved.lastFaceRescanAtMillis <= after,
+          isTrue,
+          reason: 'forced migration stamps now, restarting the window');
+      expect(await ctl.faceRescanBlockedUntil(), isNotNull);
+    });
+
     test('post-window rescan allowed and re-stamps', () async {
       final auth = FakeAuthService(_b);
       final store = InMemoryDeviceStore();
@@ -303,6 +362,69 @@ void main() {
       expect(await ctlA.upload(), isNotNull);
       expect((await store.readEnrollment())!.email, 'a@gmail.com');
       expect((await store.readEnrollment())!.lastFaceRescanAtMillis, 0);
+    });
+  });
+
+  group('gallery preservation (no pre-wipe)', () {
+    // Regression for the every-run re-scan loop: tapping Generate device
+    // key or Re-scan face used to delete the working gallery template
+    // BEFORE any new capture validated, so bailing out left sameDevice
+    // bindings with an empty gallery (face scan demanded forever).
+    // Replacement now happens inside enroll (delete-then-write per id);
+    // a failed enroll still cleans its partial rows.
+    EnrollmentController ctlWithFake(FakeAuthService auth,
+            InMemoryDeviceStore store, FakeFaceVerifier verifier) =>
+        EnrollmentController(
+          auth: auth,
+          store: store,
+          verifier: verifier,
+          deviceKey: FakeDeviceKey(),
+          presenceGate: FakePresenceGate(),
+          livenessGate: FakeLivenessGate(),
+        );
+
+    test('generateKey keeps the working gallery template', () async {
+      final auth = FakeAuthService(_b);
+      final store = InMemoryDeviceStore();
+      final verifier = FakeFaceVerifier();
+      final ctl = ctlWithFake(auth, store, verifier);
+      await ctl.signIn();
+      ctl.setRoll('B-ROLL');
+      await ctl.generateKey();
+      await ctl.enrollFace(_stills);
+      expect(await ctl.upload(), isNotNull);
+      expect((await store.readEnrollment())!.faceId.isNotEmpty, isTrue);
+      verifier.calls.clear();
+
+      // Re-key without capturing: gallery must survive the ceremony.
+      await ctl.generateKey();
+      expect(ctl.state.phase, EnrollPhase.keyReady);
+      expect(verifier.calls.where((c) => c.startsWith('remove:')), isEmpty,
+          reason: 'generateKey must not pre-wipe the gallery');
+      expect((await store.readEnrollment())!.faceId.isNotEmpty, isTrue);
+    });
+
+    test('restartFace keeps gallery + stored doc until a new capture lands',
+        () async {
+      final auth = FakeAuthService(_b);
+      final store = InMemoryDeviceStore();
+      final verifier = FakeFaceVerifier();
+      final ctl = ctlWithFake(auth, store, verifier);
+      await ctl.signIn();
+      ctl.setRoll('B-ROLL');
+      await ctl.generateKey();
+      await ctl.enrollFace(_stills);
+      expect(await ctl.upload(), isNotNull);
+      final faceBefore = (await store.readEnrollment())!.faceId;
+      expect(faceBefore.isNotEmpty, isTrue);
+      verifier.calls.clear();
+
+      // Backing out of a re-scan must leave attendance working.
+      await ctl.restartFace();
+      expect(ctl.state.phase, EnrollPhase.keyReady);
+      expect(verifier.calls.where((c) => c.startsWith('remove:')), isEmpty,
+          reason: 'restartFace must not pre-wipe the gallery');
+      expect((await store.readEnrollment())!.faceId, faceBefore);
     });
   });
 }

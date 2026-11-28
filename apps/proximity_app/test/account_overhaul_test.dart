@@ -13,6 +13,8 @@ import 'package:proximity_app/core/auth.dart';
 import 'package:proximity_app/core/cloud_sync.dart';
 import 'package:proximity_app/core/device_store.dart';
 import 'package:proximity_app/core/enrollment.dart';
+import 'package:proximity_app/core/security/user_presence.dart';
+import 'package:proximity_app/core/sync/device_hardware_id.dart';
 import 'package:proximity_app/design/app_theme.dart';
 import 'package:proximity_app/features/account/account_device_page.dart';
 import 'package:proximity_app/features/account/account_enrollment_page.dart';
@@ -111,6 +113,7 @@ List<Override> _overrides({
         store: ref.watch(deviceStoreProvider),
         verifier: FakeFaceVerifier(),
         deviceKey: FakeDeviceKey(),
+        presenceGate: FakePresenceGate(),
       ),
     ),
   ];
@@ -126,6 +129,13 @@ Future<void> _drain(WidgetTester t, [int steps = 8]) async {
 void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues({});
+    // Move-gate reads await native channels that never answer under
+    // FakeAsync — stub the hardware-id source (no reclaim in-harness).
+    HardwareDeviceIds.source = () async => '';
+  });
+
+  tearDown(() {
+    HardwareDeviceIds.source = getStableHardwareDeviceId;
   });
 
   group('compact root', () {
@@ -338,6 +348,7 @@ void main() {
     });
 
     testWidgets('collision shows already-held copy, no overwrite', (t) async {
+      // Another student in the same org holds R2002.
       final store = await _enrolledStore();
       final cloud = _boundCloud();
       // Another student in the same org holds R2002.
@@ -380,6 +391,83 @@ void main() {
       expect(find.textContaining('already held'), findsOneWidget);
       expect(cloud.devices[_email]!.roll, 'R1001');
       expect((await store.readEnrollment())!.roll, 'R1001');
+    });
+
+    testWidgets('rules-denied directory still saves (fail-open lookup)',        (t) async {
+      // Directory reads refused by rules: the guard cannot run, so the
+      // save proceeds without it instead of stranding — the write is
+      // Gmail-keyed and overwrites nothing. No scary copy on screen.
+      final store = await _enrolledStore();
+      final cloud = _boundCloud()..denyDirectorySearch = true;
+      await t.pumpWidget(ProviderScope(
+        overrides: _overrides(store: store, cloud: cloud),
+        child: MaterialApp(
+            theme: proxLightTheme(), home: AccountEnrollmentPage(acct: _acct)),
+      ));
+      await _drain(t);
+
+      await t.ensureVisible(find.byKey(const Key('account-id-edit')));
+      await _drain(t);
+      await t.tap(find.byKey(const Key('account-id-edit')));
+      await _drain(t);
+      await t.enterText(find.byKey(const Key('account-id-field')), 'R4004');
+      await t.ensureVisible(find.byKey(const Key('account-id-save')));
+      await _drain(t);
+      await t.tap(find.byKey(const Key('account-id-save')));
+      await _drain(t, 10);
+
+      expect(find.textContaining('already held'), findsNothing);
+      expect(find.textContaining('security rules'), findsNothing);
+      expect(cloud.devices[_email]!.roll, 'R4004');
+      expect((await store.readEnrollment())!.roll, 'R4004');
+      expect(t.takeException(), isNull);
+    });
+
+    testWidgets('same roll in another org does not block', (t) async {
+      // Guard is org-scoped: R2002 held at other.edu must not refuse our
+      // example.com save.
+      final store = await _enrolledStore();
+      final cloud = _boundCloud();
+      final now = DateTime.now().toUtc().millisecondsSinceEpoch;
+      cloud.devices['x@other.edu'] = StudentDeviceDoc(
+        email: 'x@other.edu',
+        uid: 'uid-x',
+        pkHex: 'ff' * 32,
+        name: 'X',
+        roll: 'R2002',
+        modelVer: kFaceVerifierVer,
+        installId: _otherInstall,
+        platform: 'android',
+        org: 'other.edu',
+        createdAtMillis: now,
+        lastSeenAtMillis: now,
+        updatedAtMillis: now,
+        pkDHex: 'aa' * 32,
+        attestationLevel: 'NONE',
+      );
+      cloud.dir['x@other.edu'] = const StudentDirectoryEntry(
+          email: 'x@other.edu', name: 'X', roll: 'R2002', org: 'other.edu');
+      await t.pumpWidget(ProviderScope(
+        overrides: _overrides(store: store, cloud: cloud),
+        child: MaterialApp(
+            theme: proxLightTheme(), home: AccountEnrollmentPage(acct: _acct)),
+      ));
+      await _drain(t);
+
+      await t.ensureVisible(find.byKey(const Key('account-id-edit')));
+      await _drain(t);
+      await t.tap(find.byKey(const Key('account-id-edit')));
+      await _drain(t);
+      await t.enterText(find.byKey(const Key('account-id-field')), 'R2002');
+      await t.ensureVisible(find.byKey(const Key('account-id-save')));
+      await _drain(t);
+      await t.tap(find.byKey(const Key('account-id-save')));
+      await _drain(t, 10);
+
+      expect(find.textContaining('already held'), findsNothing);
+      expect(cloud.devices[_email]!.roll, 'R2002');
+      expect((await store.readEnrollment())!.roll, 'R2002');
+      expect(t.takeException(), isNull);
     });
 
     testWidgets('rules-denied shows friendly error, never raw text', (t) async {

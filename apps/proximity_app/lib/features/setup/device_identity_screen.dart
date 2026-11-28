@@ -84,6 +84,8 @@ class _DeviceIdentityContentState extends ConsumerState<DeviceIdentityContent> {
   bool _busy = false;
 
   Future<StoredEnrollment?> _enrollment() async {
+    // Unexpected failures stay null (offline-looking) rather than
+    // parking the flow.
     try {
       return await ref.read(deviceStoreProvider).readEnrollment();
     } catch (_) {
@@ -92,7 +94,8 @@ class _DeviceIdentityContentState extends ConsumerState<DeviceIdentityContent> {
   }
 
   /// Move status for the signed-in Gmail, or null when it cannot be
-  /// determined (offline / unavailable / signed out). Never throws.
+  /// determined (offline / unavailable / signed out). Unexpected
+  /// failures stay null. Never throws otherwise.
   Future<StudentGate?> _gate(String? email) async {
     if (email == null || email.isEmpty || !canUseFace()) return null;
     try {
@@ -157,8 +160,17 @@ class _DeviceIdentityContentState extends ConsumerState<DeviceIdentityContent> {
         // device store + cloud claim + face/device trust stack,
         // none of which exists on web/desktop records builds
         if (canUseFace()) ...[
-          DeviceKeySection(loadEnrollment: _enrollment),
-          DeviceMoveSection(email: acct?.email, loadGate: _gate),
+          DeviceKeySection(
+            loadEnrollment: _enrollment,
+            account: acct,
+            linkedGmail: linked?.gmail,
+          ),
+          DeviceMoveSection(
+            email: acct?.email,
+            loadGate: _gate,
+            unlockAccount: acct,
+            linkedGmail: linked?.gmail,
+          ),
           const SizedBox(height: ProxSpacing.sm),
           const Divider(),
           const DeviceOfflineNote(),

@@ -367,7 +367,9 @@ void main() {
     // a ZERO sigAck, so the student logged `BAD prof signature` while the
     // professor logged `unknown-pkS` — the same event, two stories. Every
     // early invalid is now signed; unpinned first-seen emails still mark
-    // (TOFU, offline-first) with a `first-seen` log token.
+    // (TOFU, offline-first) with a `first-seen` log token; stale pins mark
+    // with an `unverified-student-key` flag (refusing would make marking
+    // internet-dependent).
     final prof = ProxCrypto.generateEdKeypair();
     final stu = ProxCrypto.generateEdKeypair();
     final fd = freshDevice(email: _email, pkS: pk32(stu.publicKey));
@@ -408,9 +410,23 @@ void main() {
           isTrue);
       expect(proved.last, contains('first-seen'));
       // 2) Stale pin (professor cached an older key, student re-enrolled):
-      // fails closed as unknown-pkS — but the ACK VERIFIES, so the student
-      // sees the true verdict instead of `BAD prof signature`.
+      // marks WITH an unverified-student-key flag (offline-first: refusing
+      // would make marking internet-dependent) — and the ACK VERIFIES, so
+      // the student sees a clean mark instead of `BAD prof signature`.
+      // Fresh window (new single-use scope — same-j would replay into
+      // duplicate-confirmed and mask the flag, unlike the field where
+      // retries ride the next rotation).
       server.pinStudentKey(_email, hexEncode(Uint8List(32)), force: true);
+      server.openWindow(
+        WindowParams(
+          sessionId: server.window!.sessionId,
+          windowId: randBytes(6),
+          secret: randBytes(32),
+          t0: DateTime.now().toUtc(),
+          classLabel: 'CS201-Room301',
+        ),
+        2,
+      );
       final cj2 = server.window!.challengeFor(0);
       final desc2 = await client.fetchWindow(cj2);
       final stale = await proveFresh(
@@ -423,8 +439,9 @@ void main() {
         fd: fd,
         face: 0.9,
       );
-      expect(stale.decision, ProveDecision.invalid);
-      expect(stale.reason, 'unknown-pkS');
+      expect(stale.decision, ProveDecision.confirmed);
+      expect(stale.reason, 'ok');
+      expect(stale.flags, contains('unverified-student-key'));
       expect(
           stale.verifyAck(
             profPk: prof.publicKey,
@@ -434,12 +451,17 @@ void main() {
             studentId: _email,
           ),
           isTrue,
-          reason: 'early invalids must verify — never BAD-sig');
+          reason: 'flagged marks must verify — never BAD-sig');
       expect(proved.last, contains('pin-mismatch'));
+      expect(proved.last, contains('unverified-student-key'));
+      // Same holder across windows: still one present body, now flagged.
+      expect(server.tally.presentCount, 1);
       // 3) Forced re-pin (what the professor's per-window prefetch now
-      // does): the fresh directory key converges instead of refusing for
-      // the rest of the session. New window (new single-use scope), same
-      // student key — marks normally.
+      // does): the fresh directory key converges — the flag drops on the
+      // next proof. New window (new single-use scope), same student key —
+      // marks normally with no flag.
+      server.pinStudentKeys({_email: hexEncode(pk32(stu.publicKey))},
+          force: true);
       server.pinStudentKeys({_email: hexEncode(pk32(stu.publicKey))},
           force: true);
       server.openWindow(
@@ -450,7 +472,7 @@ void main() {
           t0: DateTime.now().toUtc(),
           classLabel: 'CS201-Room301',
         ),
-        2,
+        3,
       );
       final cj3 = server.window!.challengeFor(0);
       final desc3 = await client.fetchWindow(cj3);
@@ -626,7 +648,7 @@ void main() {
     }
   });
 
-  test('absent sighting still invalid after grace', () async {
+  test('absent radio sighting confirms immediately under Option A', () async {
     final prof = ProxCrypto.generateEdKeypair();
     final stu = ProxCrypto.generateEdKeypair();
     final fd = freshDevice(email: _email, pkS: pk32(stu.publicKey));
@@ -653,9 +675,10 @@ void main() {
       final cj = window.challengeFor(window.jForTime(DateTime.now().toUtc()));
       final desc = await client.fetchWindow(cj);
       final res = await proveOnce(client, desc, cj, desc.jNow, stu, fd: fd);
-      expect(res.decision, ProveDecision.invalid);
-      expect(res.reason, 'no-ble-sighting');
-      expect(server.tally.presentCount, 0);
+      // Option A: Possession of the rotating air challenge C_j + valid biometric/HW keys
+      // proves physical presence. Absent return sighting confirms immediately without delay.
+      expect(res.decision, ProveDecision.confirmed);
+      expect(server.tally.presentCount, 1);
     } finally {
       client.close();
       await server.stop();
@@ -711,6 +734,47 @@ void main() {
       // A token from no live epoch is still rejected (fake professor?).
       await expectLater(
           client.fetchWindow(Uint8List.fromList(List.filled(8, 7))),
+          throwsStateError);
+    } finally {
+      client.close();
+      await server.stop();
+    }
+  });
+
+  test('relay-delay token (j-2) verifies via two-tick fallback in 500-seat hall',
+      () async {
+    // In a 500-seat hall with mesh relays, the heard token can be two ticks
+    // (20s) behind the live rotation. The server ships sigP_prev2 so the
+    // client can verify j-2 without 'prof signature mismatch'.
+    final prof = ProxCrypto.generateEdKeypair();
+    final stu = ProxCrypto.generateEdKeypair();
+    final server = await makeServer(prof: prof, stu: stu);
+    final client = ProxClient(host: '127.0.0.1', port: server.port);
+    try {
+      server.openWindow(
+        WindowParams(
+          sessionId: server.window!.sessionId,
+          windowId: randBytes(6),
+          secret: randBytes(32),
+          t0: DateTime.now().toUtc().subtract(const Duration(seconds: 22)),
+          classLabel: 'CS500-Auditorium',
+        ),
+        1,
+      );
+      final w = server.window!;
+      expect(w.jForTime(DateTime.now().toUtc()), 2);
+      // Radio challenge from j=0 (2 ticks behind) verifies via sigP_prev2
+      final descPrev2 = await client.fetchWindow(w.challengeFor(0));
+      expect(descPrev2.jNow, 0);
+      // Radio challenge from j=1 (1 tick behind) verifies via sigP_prev
+      final descPrev = await client.fetchWindow(w.challengeFor(1));
+      expect(descPrev.jNow, 1);
+      // Live radio challenge j=2 verifies via live sigP
+      final desc = await client.fetchWindow(w.challengeFor(2));
+      expect(desc.jNow, 2);
+      // Stale token older than 2 ticks (j >= 3 behind) fails
+      await expectLater(
+          client.fetchWindow(Uint8List.fromList(List.filled(8, 9))),
           throwsStateError);
     } finally {
       client.close();

@@ -16,6 +16,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:proximity_app/core/sync/device_hardware_id.dart';
+
 import 'package:proximity_app/core/auth.dart';
 import 'package:proximity_app/core/cloud_sync.dart';
 import 'package:proximity_app/core/app_config/force_update.dart';
@@ -103,6 +105,15 @@ Future<WidgetRef> _pumpRef(WidgetTester t, ProviderContainer container) async {
 }
 
 void main() {
+  // Hardware id has no native side in tests (and its channel deadlines
+  // freeze under FakeAsync): never touch the real reader here.
+  setUp(() {
+    HardwareDeviceIds.source = () async => '';
+  });
+  tearDown(() {
+    HardwareDeviceIds.source = getStableHardwareDeviceId;
+  });
+
   group('entry relink (Task 1)', () {
     testWidgets('same-Gmail sign-in restores linked identity', (t) async {
       final store = await _enrolledStore();
@@ -254,6 +265,52 @@ void main() {
       // Never navigated on the timeout path.
       expect(container.read(appModeProvider), AppMode.unset);
     });
+
+  group('unlock outcomes (linked / empty / error)', () {
+    const acct = SignedAccount(
+        email: _email,
+        displayName: 'Test User',
+        uid: 'test-uid',
+        org: 'example.com');
+
+    testWidgets('linked outcome restores identity', (t) async {
+      final store = await _enrolledStore();
+      final container = _container(store: store, account: acct);
+      addTearDown(container.dispose);
+      final ref = await _pumpRef(t, container);
+
+      expect(await attemptUnlockIdentity(ref, acct), UnlockOutcome.linked);
+      expect(container.read(linkedIdentityProvider)!.gmail, _email);
+    });
+
+    testWidgets('empty store yields empty, provider untouched', (t) async {
+      final store = InMemoryDeviceStore();
+      final container = _container(store: store, account: acct);
+      addTearDown(container.dispose);
+      final ref = await _pumpRef(t, container);
+
+      expect(await attemptUnlockIdentity(ref, acct), UnlockOutcome.empty);
+      expect(container.read(linkedIdentityProvider), isNull);
+    });
+
+    testWidgets('read failure yields error, never linked', (t) async {
+      // Fail-safe direction: a store read failure is not a proven
+      // absence — the shell aborts the resolve (no push, retry later)
+      // instead of pushing setup over possibly-existing data.
+      for (final msg in [
+        'Secure storage is temporarily unreadable — try again.',
+        'disk full',
+      ]) {
+        final store = _ThrowingStore(StateError(msg));
+        final container = _container(store: store, account: acct);
+        addTearDown(container.dispose);
+        final ref = await _pumpRef(t, container);
+
+        expect(await attemptUnlockIdentity(ref, acct), UnlockOutcome.error);
+        expect(container.read(linkedIdentityProvider), isNull);
+      }
+    });
+  });
 
     testWidgets('resume narrates the wait while busy', (t) async {
       // The disabled-button silence is what read as "no response": while
@@ -424,3 +481,13 @@ void main() {
 }
 
 Future<void> _noopContinue(Map<String, String> role, String which) async {}
+
+/// DeviceStore that throws a scripted error on enrollment reads (I/O
+/// failure probe for the unlock outcomes).
+class _ThrowingStore extends InMemoryDeviceStore {
+  final Object error;
+  _ThrowingStore(this.error);
+
+  @override
+  Future<StoredEnrollment?> readEnrollment() async => throw error;
+}

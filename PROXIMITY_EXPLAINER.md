@@ -62,7 +62,7 @@ IN CLASS (offline, classroom WiFi + Bluetooth)
       → face check (~1 sec)
       → sign proof with phone-locked key
       → send over WiFi
-    Professor verifies (fresh? signed? face ok? really seen over radio?)
+    Professor verifies (fresh C_j? hardware key signed? face ok? channel-bound?)
       → returns signed receipt → student sees "✓ Marked"
 
   Professor: Stop → grace period → End attendance → record saved on device
@@ -116,9 +116,9 @@ Sign in, pick a display name. No face, no single-device limit. Can skip sign-in 
 ### 3.2 In class — professor
 
 1. Open a course → **Take attendance** → hosting starts (HTTPS up, class announced every 2s, IP shown).
-2. Students land in the **waiting room** (live count).
+2. Students land in the **waiting room** (no count — the waiting count lives professor-side).
 3. Tap **Start** → window opens (no timer — stays open until Stop), Bluetooth starts shouting a new secret every 10 seconds.
-4. Watch `present / waiting`, waiting list, manual requests. **Take another round** adds Round 2, 3… (Present = passed *every* round). **Retake** re-runs the same round with fresh secrets.
+4. Watch `present / waiting`, waiting list, manual requests. **Take another round** adds Round 2, 3… (Present = passed *every* round). **Resume** re-opens the stopped round (marks merge); **Discard** drops it; **Retake** (same round, fresh secrets) lives in the More menu.
 5. Tap **Stop** (short grace for proofs already on the wire) → **End attendance** → record saved on-device, hosting shuts down, all ports close. Export (per-session CSV, date-range matrix) happens separately from the course page.
 
 ### 3.3 In class — student (mostly automatic)
@@ -149,7 +149,7 @@ Read each block the same way: **Does → Why this one → Good → Bad → Preve
 
 - **Does:** Splits pure logic (crypto/math) from radio, network, and local records.
 - **Why:** Pure-Dart crypto can be unit-tested fast with zero phone needed; radio/network can evolve without touching signatures.
-- **Good:** Fast tests (1400+), clear ownership, web-safe conditional shims.
+- **Good:** Fast tests (1600+), clear ownership, web-safe conditional shims.
 - **Bad:** More packages to version and keep in sync.
 - **Prevents:** A WiFi bug breaking signature code; untestable spaghetti.
 
@@ -259,10 +259,10 @@ Read each block the same way: **Does → Why this one → Good → Bad → Preve
 
 ### 4.16 `flutter_secure_storage` (vault on the phone)
 
-- **Does:** Hardware-backed vault (biometric Class-3 on Android, this-device-only on iOS, backups disabled) for keys, install ID, session state.
-- **Why:** OS keystores beat any app-level hiding.
-- **Good:** Survives restarts; clones/dual-apps get separate IDs (one enrollment per install enforced both client- and server-side).
-- **Bad:** History/outbox JSON stays in plaintext prefs (rooted-read residual — the seal key itself never lives there).
+- **Does:** Hardware-backed vault (prompt-free Keystore/Keychain, this-device-only, backups disabled) for keys, install ID, session state. Explicit user presence (`local_auth`, biometric-or-PIN) fires only at enrollment Save — never per-read, on any device.
+- **Why:** OS keystores beat any app-level hiding; and auth-bound reads crash KeyStore2-strict phones (2026-10-02 field FATAL), so gating lives at Save + in the HW signing key, not in storage reads.
+- **Good:** Survives restarts; clones/dual-apps get separate IDs (one enrollment per install enforced both client- and server-side); identical behavior on every phone (no biometric hardware needed to read).
+- **Bad:** History/outbox JSON stays in plaintext prefs (rooted-read residual — the seal key itself never lives there). Enrollment metadata is at-rest readable on an unlocked device; signing still needs the HW key + face.
 - **Prevents:** Backup-restore identity theft; casual file-copy clones.
 
 ### 4.17 `flutter_riverpod` (state plumbing)

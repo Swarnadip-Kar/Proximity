@@ -56,6 +56,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: '3.47.2'
           cache: true
       - run: flutter analyze
       - run: flutter test
@@ -106,6 +107,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: '3.47.2'
           cache: true
       - run: flutter config --enable-windows-desktop
       - run: flutter pub get
@@ -132,6 +134,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: '3.50.1'
           cache: true
       - run: flutter config --enable-linux-desktop
       - run: flutter pub get
@@ -153,6 +156,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: '3.47.2'
           cache: true
       - run: flutter pub get
       # Records-only compile gate: the ONLY job that compiles the

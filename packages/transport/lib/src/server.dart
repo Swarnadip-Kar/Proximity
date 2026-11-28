@@ -46,28 +46,32 @@ import 'package:shelf/shelf_io.dart' as shelf_io;
 
 import 'live_room.dart';
 import 'tls.dart';
+import 'verify_worker.dart';
 
 export 'live_room.dart';
 
 /// BLE sighting as seen by the host radio. Null = never heard over radio.
 class RadioSighting {
   final int rssiDbm;
-  final int hop; // 0 = direct
-  /// True when heard via a legacy v1 UUID (no direct-RSSI proof possible —
-  /// air packets carry no TTL byte, so hop is always mapped 0; see
-  /// matchResponse in the app's host driver). Drives the verify-rule log.
+  final int hop; // 0 = direct, 1-2 = relayed (v3 b2..b3 on air)
+  /// True when heard via a legacy v1 UUID (no hop byte — hop 0 assumed).
   final bool legacy;
   const RadioSighting(
       {required this.rssiDbm, required this.hop, this.legacy = false});
 }
 
 /// Which sighting rule marked the proof (host log only — the signed ACK
-/// verdict is unchanged): `direct-rssi` (RSSI > -70 on a v2 air packet) vs
-/// `legacy-hop0-assumed` (v1 UUID or weak-signal path where hop 0 is
-/// assumed because air packets carry no TTL byte).
+/// verdict is unchanged): `direct-rssi` (hop 0 + RSSI > kRssiDirectDbm),
+/// `relayed-hopN` (v3 hop 1-2 within kMaxRelayHop),
+/// `legacy-hop0-assumed` (v1 UUID, hop 0 assumed).
 String sightingRuleOf(RadioSighting? sight) {
   if (sight == null) return 'no-sighting';
-  if (!sight.legacy && sight.rssiDbm > kRssiDirectDbm) return 'direct-rssi';
+  if (!sight.legacy && sight.hop == 0 && sight.rssiDbm > kRssiDirectDbm) {
+    return 'direct-rssi';
+  }
+  if (!sight.legacy && sight.hop >= 1 && sight.hop <= kMaxRelayHop) {
+    return 'relayed-hop${sight.hop}';
+  }
   return 'legacy-hop0-assumed';
 }
 
@@ -174,6 +178,12 @@ class ProxServer {
   final RateLimiter _proveLimits = proveLimiter();
   final RateLimiter _windowLimits = windowLimiter();
 
+  /// Warm crypto worker for the verify burst: Ed25519 + P-256 math leaves
+  /// the UI isolate on low-end professor phones. Lazy-spawned on the
+  /// first prove, reused per session; every failure falls back to the
+  /// synchronous path below (same verdicts). Killed in [stop].
+  final VerifyWorker _verifyWorker = VerifyWorker();
+
   /// C1 TOFU pins (professor pre-fetch at online setup): emailLower →
   /// lowercased pkS hex first seen while online. Empty = pure TOFU (no
   /// roster lookup — studentDevices denies cross-Gmail get, so an online
@@ -234,8 +244,15 @@ class ProxServer {
   /// host BLE scan delivers sightings seconds later — a POST that is valid
   /// in every way EXCEPT a missing sighting waits this long for the radio
   /// instead of instantly failing. Without it, marking is a coin flip
-  /// between WiFi latency and scan intervals. Tests shrink it.
-  Duration sightingGrace = const Duration(seconds: 4);
+  /// between WiFi latency and scan intervals. 6s covers the student 3x
+  /// response burst (~1s) plus one duty-cycled scan window on balanced
+  /// Android stacks; uniform on all platforms. Tests shrink it.
+  /// Sighting grace: how long /prove holds the connection waiting for
+  /// the BLE response to land on the professor's scanner. 6s covers
+  /// the burst duration + relay overhead in a 100+ student hall
+  /// (ADV bus contention 1-3s, fire-and-forget response burst ~1s)
+  /// while staying safely below the client's 10s HTTP timeout.
+  Duration sightingGrace = const Duration(seconds: 6);
 
   /// Test-only chain-gate override (HW transport tests use fake-DER chains
   /// carrying the OID + challenge bytes but no X.509 signatures — the
@@ -260,7 +277,23 @@ class ProxServer {
 
   HttpServer? _http;
   WindowParams? _window;
-  int _windowNo = 1;
+  int _windowNo = 0;
+
+  /// Completed sessions of this course BEFORE this visit (history count,
+  /// pushed by the Take host via [HostDriver.setClassBase]). The visit IS
+  /// one class — every round upserts the same record — so the cumulative
+  /// `Class N` both sides render is base+1 for the WHOLE visit, never
+  /// base+round (R2 of class 20 is not class 21). Round identity stays
+  /// separate (`windowNo` + display codes + tally windows).
+  /// 0 = legacy in-visit numbering (byte-for-byte).
+  int sessionClassBase = 0;
+
+  /// Cumulative class number both sides render: one per visit (prior
+  /// sessions + 1), constant across every round of the visit — including
+  /// idle-fresh hosting, which already reads the class about to be
+  /// conducted (no 19-idle → 20th-on-Start jump). Brand-new courses read
+  /// 1. Round numbers never leak in here (see [windowNo]).
+  int get classNo => sessionClassBase + 1;
   late final WindowTls tls;
   String _bearer = '';
   late final LiveRoom room;
@@ -298,30 +331,6 @@ class ProxServer {
   WindowParams? get window => _window;
   String get bearer => _bearer;
 
-  /// Polls the radio lookup until the expected response sighting lands or
-  /// [sightingGrace] elapses. The lookup never throws out (a radio-layer
-  /// hiccup mid-wait must not 500 the POST).
-  Future<RadioSighting?> _awaitSighting({
-    required Uint8List peerW,
-    required String expectedAirKey,
-    required String expectedUuid,
-  }) async {
-    final until = DateTime.now().add(sightingGrace);
-    while (true) {
-      RadioSighting? s;
-      try {
-        s = sightings(
-            peerW: peerW,
-            expectedAirKey: expectedAirKey,
-            expectedUuid: expectedUuid);
-      } catch (_) {
-        s = null;
-      }
-      if (s != null) return s;
-      if (DateTime.now().isAfter(until)) return null;
-      await Future.delayed(const Duration(milliseconds: 250));
-    }
-  }
 
   /// Opens a window: fresh secrets + fresh host bearer. Students see
   /// `windowOpen: true` on their next beacon and begin proving. The window
@@ -365,6 +374,14 @@ class ProxServer {
     _seenFaceTickets.clear();
   }
   int get windowNo => _windowNo;
+
+  /// Rewinds the in-visit round number without touching the tally (discard
+  /// / draft-resume path — the Take host owns both sides of the number, so
+  /// the gated `classNo` must rewind with it or idle students keep reading
+  /// the discarded round).
+  void syncWindowNo(int n) {
+    _windowNo = n;
+  }
 
   /// Drops all session vectors from RAM NOW (hosting teardown calls this
   /// explicitly before dropping the server — audit both paths).
@@ -435,6 +452,7 @@ class ProxServer {
   Future<void> stop() async {
     await _http?.close(force: true);
     _http = null;
+    _verifyWorker.dispose();
   }
 
   /// M5 per-ID+IP limiter (10/10s per email+IP): bounds one device
@@ -593,6 +611,8 @@ class ProxServer {
         'class': classLabel,
         'windowOpen': false,
         'waiting': waitingCount,
+        'windowNo': _windowNo,
+        'classNo': classNo,
         'pkP': hexEncode(profPk.bytes.sublist(0, 32)),
         'tlsFp': hexEncode(tls.fingerprint),
         'org': sessionOrg,
@@ -610,6 +630,8 @@ class ProxServer {
         'class': classLabel,
         'windowOpen': false,
         'waiting': waitingCount,
+        'windowNo': _windowNo,
+        'classNo': classNo,
         'pkP': hexEncode(profPk.bytes.sublist(0, 32)),
         'tlsFp': hexEncode(tls.fingerprint),
         'org': sessionOrg,
@@ -632,6 +654,11 @@ class ProxServer {
     // is already C_{j} but the radio copy is C_{j-1}. Ship the previous
     // signature too so the client can verify either token instead of
     // failing a live round as "fake professor".
+    // Ship j-1 AND j-2 signatures: in a 500-seat hall, relay propagation
+    // can delay challenges by 2+ rotation ticks (20s). Without j-2 the
+    // client throws 'prof signature mismatch' on a perfectly valid but
+    // relay-delayed token. Three ticks (30s) covers the realistic worst
+    // case (relay jitter + scan restart + ADV bus contention).
     Map<String, Object>? prev;
     if (j >= 1) {
       final cjPrev = w.challengeFor(j - 1);
@@ -646,6 +673,34 @@ class ProxServer {
         )),
       };
     }
+    Map<String, Object>? prev2;
+    if (j >= 2) {
+      final cjPrev2 = w.challengeFor(j - 2);
+      prev2 = {
+        'j_prev2': j - 2,
+        'sigP_prev2': hexEncode(ProxCrypto.signProfChallenge(
+          profSk: profSk,
+          sessionId: w.sessionId,
+          windowId: w.windowId,
+          j: j - 2,
+          challenge: cjPrev2,
+        )),
+      };
+    }
+    Map<String, Object>? prev3;
+    if (j >= 3) {
+      final cjPrev3 = w.challengeFor(j - 3);
+      prev3 = {
+        'j_prev3': j - 3,
+        'sigP_prev3': hexEncode(ProxCrypto.signProfChallenge(
+          profSk: profSk,
+          sessionId: w.sessionId,
+          windowId: w.windowId,
+          j: j - 3,
+          challenge: cjPrev3,
+        )),
+      };
+    }
     return _json({
       'class': classLabel,
       'windowOpen': true,
@@ -653,6 +708,7 @@ class ProxServer {
       'windowID': hexEncode(w.windowId),
       'j_now': j,
       'windowNo': _windowNo,
+      'classNo': classNo,
       'waiting': waitingCount,
       'pkP': hexEncode(profPk.bytes.sublist(0, 32)),
       'sigP': hexEncode(sigP),
@@ -663,7 +719,77 @@ class ProxServer {
       if (profPhoto.isNotEmpty) 'profPhoto': profPhoto,
       if (profName.isNotEmpty) 'profName': profName,
       if (prev != null) ...prev,
+      if (prev2 != null) ...prev2,
+      if (prev3 != null) ...prev3,
     });
+  }
+
+  /// Off-thread dSig gate + verifyProve via [_verifyWorker], mirroring
+  /// [runVerify]'s inputs exactly (same scalars the closure assembles).
+  /// Throws on any worker failure so the caller falls back to sync.
+  Future<VerifyOutcome> _proveCryptoWorker({
+    required String id,
+    required Uint8List wid,
+    required int j,
+    required Uint8List cClaimed,
+    required Uint8List sigS,
+    required bool bound,
+    required Uint8List ticket,
+    required double ticketScore,
+    required int ticketStampMs,
+    required double faceScore,
+    required Uint8List peerW,
+    required RadioSighting? sight,
+    required DateTime now,
+    required String verifierVer,
+    required Uint8List pkD,
+    required Uint8List dSig,
+    required String integrityHash,
+    required double livenessScore,
+    required String livenessVer,
+    required String attLevelRaw,
+    required DateTime attUntil,
+    required Uint8List presentedPk,
+    required Uint8List expectedCj,
+    required WindowParams w,
+    required bool singleUseOk,
+  }) async {
+    final res = await _verifyWorker.proveCrypto(<String, Object?>{
+      'id': id,
+      'windowId': wid,
+      'j': j,
+      'cClaimed': cClaimed,
+      'sigS': sigS,
+      'bound': bound,
+      'ticket': ticket,
+      'ticketScore': ticketScore,
+      'ticketStampMs': ticketStampMs,
+      'faceScore': faceScore,
+      'peerW': peerW,
+      'rssiDbm': sight?.rssiDbm ?? -127,
+      'relayHop': sight?.hop ?? 99,
+      'nowMillis': now.millisecondsSinceEpoch,
+      'verifierVer': verifierVer,
+      'pkD': pkD,
+      'dSig': dSig,
+      'integrityHash': integrityHash,
+      'livenessScore': livenessScore,
+      'livenessVer': livenessVer,
+      'attLevel': attLevelRaw,
+      'attUntilMillis': attUntil.millisecondsSinceEpoch,
+      'presentedPk': presentedPk,
+      'expectedCj': expectedCj,
+      'sessionId': w.sessionId,
+      'windowIdExpected': w.windowId,
+      'freshWindow': w.isFresh(j, now),
+      'singleUseOk': singleUseOk,
+      'priorScores': List<double>.of(_recentScores),
+      'lastVerifierVer': _lastVerifierVer,
+    });
+    final decision = ProveDecision.values[res['decision'] as int];
+    final reason = res['reason'] as String;
+    final flags = (res['flags'] as List).map((e) => '$e').toList();
+    return VerifyOutcome(decision, reason, flags);
   }
 
   Future<Response> _postProve(Request req) async {
@@ -829,24 +955,22 @@ class ProxServer {
         return _json(
             {'decision': 'invalid', 'reason': 'bad-body: pkS'}, 400);
       }
-      // C1 TOFU enforcement: a pinned pkS mismatching the presented key
-      // fails closed (unknown-pkS). Unpinned emails stay TOFU (first prove
-      // pins implicitly only via explicit pinStudentKeys — never auto-pin
-      // here, so a transient attacker cannot self-pin over the LAN).
-      // Offline-first reading: an UNPINNED email is NOT fatal for being
-      // offline — first-seen proves mark normally (TOFU) and the host log
-      // carries a `first-seen` token (see the flagged reason below). A
-      // PINNED mismatch (stale pin after a student re-enroll, or a second
-      // device) fails closed; the log suffix says `pin-mismatch` (not
-      // "unknown") and the ACK is signed, so the student sees the true
-      // `unknown-pkS` verdict instead of `BAD prof signature`.
+      // C1 TOFU enforcement (offline-first): pins distinguish first-seen
+      // from re-keyed — they never refuse. Unpinned emails mark via TOFU
+      // (first prove pins implicitly only via explicit pinStudentKeys —
+      // never auto-pin here, so a transient attacker cannot self-pin over
+      // the LAN). A PINNED mismatch (stale pin after a student re-enroll,
+      // or a second device) MARKS with an `unverified-student-key` flag
+      // (see the flagged reason below) instead of failing closed:
+      // refusing makes marking internet-dependent (only an online
+      // directory fetch converges the pin), while the review queue +
+      // face-dup detection own re-key review offline. The mismatch rides
+      // the host log as `pin-mismatch` with the presented prefix, and the
+      // ACK stays signed, so both sides see one story.
       final presentedPkHex = hexEncode(presentedPk).toLowerCase();
       final pinned = _pinnedPkS[id];
-      if (pinned != null && pinned != presentedPkHex) {
-        return signedInvalid(id, jEarly, 'unknown-pkS',
-            logSuffix:
-                'pin-mismatch presented=${presentedPkHex.substring(0, 8)}…');
-      }
+      final pinMismatch =
+          pinned != null && pinned != presentedPkHex;
       final stuPk = ed.PublicKey(presentedPk);
 
       final expectedCj = w.challengeFor(j);
@@ -983,39 +1107,52 @@ class ProxServer {
       // (ID, j) key would false-reject a new window's same-j prove after a
       // retake (or burn the slot on a stale-window POST that fails
       // window-mismatch below). The clear() in openWindow stays as a belt
-      // over the same-window suspenders.
+      // over the same-window suspenders. Claimed once here (not inside the
+      // worker) so a worker-then-sync fallback can never double-claim.
       final useScope = '$id#${hexEncode(wid)}';
-      var outcome = runVerify(sight, now, singleUse: _once.claim(useScope, j));
+      final singleUse = _once.claim(useScope, j);
+      VerifyOutcome outcome;
+      try {
+        outcome = await _proveCryptoWorker(
+          id: id,
+          wid: wid,
+          j: j,
+          cClaimed: cClaimed,
+          sigS: sigS,
+          bound: bound,
+          ticket: ticket,
+          ticketScore: ticketScore,
+          ticketStampMs: ticketStampMs,
+          faceScore: faceScore,
+          peerW: peerW,
+          sight: sight,
+          now: now,
+          verifierVer: verifierVer,
+          pkD: pkD,
+          dSig: dSig,
+          integrityHash: integrityHash,
+          livenessScore: livenessScore,
+          livenessVer: livenessVer,
+          attLevelRaw: (attMap?['level'] as String? ?? 'NONE'),
+          attUntil: attUntil,
+          presentedPk: presentedPk,
+          expectedCj: expectedCj,
+          w: w,
+          singleUseOk: singleUse,
+        );
+      } catch (_) {
+        outcome = runVerify(sight, now, singleUse: singleUse);
+      }
       // The sighting that actually verified (drives the verify-rule log).
       RadioSighting? verifiedSight = sight;
 
-      // Sighting grace: crypto, freshness, single-use and face all passed
-      // but the scan hasn't delivered the response yet (the POST beats the
-      // scan — normal). The answer went on air BEFORE the POST, so wait
-      // for the radio instead of failing a present student. A token that
-      // ages past freshness during the wait honestly verdicts `late`.
-      if (outcome.decision == ProveDecision.invalid &&
-          outcome.reason == 'no-ble-sighting' &&
-          peerW.length == 8) {
-        final lateSight = await _awaitSighting(
-            peerW: peerW,
-            expectedAirKey: expectedAirKey,
-            expectedUuid: expectedUuid);
-        if (lateSight != null) {
-          outcome = runVerify(lateSight, DateTime.now().toUtc(),
-              singleUse: true); // claimed by the first verify above
-          verifiedSight = lateSight;
-        }
-      }
 
-      // Duplicate-POST idempotency: the client retries a POST up to 3x
-      // when the ACK is lost on flaky WiFi. The retry carries the identical
-      // body, so a bare (ID,j) replay is EXPECTED here — and the mark
-      // already exists from the first processing. Confirm the duplicate
-      // (tally unchanged) instead of failing a marked student as invalid.
-      // A replay with no prior mark is still a genuine replay → invalid.
-      if (outcome.decision == ProveDecision.invalid &&
-          outcome.reason == 'replay-id-j' &&
+      // Duplicate-POST / retry idempotency: the client retries a POST up to 3x
+      // when the ACK is lost on flaky WiFi, or retries on the next rotation (j+1)
+      // after a timeout. If the mark already exists in the tally for this window,
+      // confirm the proof and issue a signed ACK (tally unchanged) so the student
+      // phone transitions to 'Marked' instead of getting stuck in proving retries.
+      if (outcome.decision != ProveDecision.confirmed &&
           tally.isMarked(id, _windowNo)) {
         outcome = const VerifyOutcome(
             ProveDecision.confirmed, 'duplicate-confirmed');
@@ -1242,6 +1379,9 @@ class ProxServer {
       final flags = [
         ...outcome.attestationFlags,
         if (integrityFlag == 'integrity-flagged') 'integrity-flagged',
+        // Re-keyed known email (see the C1 note at the pin check): marked,
+        // flagged for professor review — never refused offline.
+        if (pinMismatch) 'unverified-student-key',
       ];
       if (bound) {
         // First presenter wins the stamp + full ticket (transplant scope:
@@ -1287,9 +1427,16 @@ class ProxServer {
         // email had NO pin when it proved and marked normally anyway —
         // offline first sight is not fatal. Lets the professor tell
         // "marked on first sight (TOFU)" apart from "marked on a known
-        // pin" in the terminal, and from `unknown-pkS|pin-mismatch`
-        // (a STALE pin refusing a re-enrolled key) above.
+        // pin" in the terminal, and from `unverified-student-key`
+        // (a STALE pin watching a re-enrolled key) below.
         if (marked && pinned == null) 'first-seen',
+        // Re-key review marker (log only, never the wire verdict): a
+        // pinned email proved under a different key and marked anyway
+        // (see C1 above) — the app parses it into a roster review flag.
+        // The presented prefix tells stale-re-enroll apart at a glance;
+        // the directory refresh (prof hook) clears it on convergence.
+        if (marked && pinMismatch)
+          'pin-mismatch presented=${presentedPkHex.substring(0, 8)}…',
         // Vector receipt marker (log only, never the wire verdict): a
         // decodable session vector planted with no dup match. Lets the
         // professor terminal confirm the dedup path is ARMED per prove

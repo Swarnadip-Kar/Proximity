@@ -46,9 +46,10 @@ abstract final class ProxDurations {
   /// [ProxStateBadge].
   static const dotPulse = Duration(milliseconds: 800);
 
-  /// System-log flush cadence: bursty radio entries coalesce to ≤5
-  /// setStates/s. Consumed by the log views.
-  static const logFlush = Duration(milliseconds: 200);
+  /// System-log flush cadence: bursty radio entries coalesce to ≤2
+  /// setStates/s (was 5/s — drawer rebuild + autoscroll dominated old
+  /// phones during BLE bursts). Consumed by the log views.
+  static const logFlush = Duration(milliseconds: 500);
 
   /// Directory-search debounce (one round trip per pause, stale
   /// generations dropped). Consumed by the manual-add form.
@@ -353,10 +354,11 @@ abstract final class ProxLogColors {
 // Everything below is ADDITIVE: legacy classes above are frozen (see
 // their rebuild section migrates them onto this API.
 // How a screen reads tokens:
-//   final c = ProximityColors.of(context); // ThemeExtension, dark/light pair
-//   color: c.statusMarked,
-//   decoration: BoxDecoration(gradient: c.gradientBrand),
-//   boxShadow: [c.glowLive.toShadow(), c.elevationRaised],
+// ```dart
+// final c = ProximityColors.of(context); // ThemeExtension, dark/light pair
+// color: c.statusMarked,
+// ```
+// See the members below for the full surface.
 // ---------------------------------------------------------------------------
 
 /// Responsive layout rules, redesign §10 (narrow / wide breakpoints).
@@ -364,7 +366,7 @@ abstract final class ProxLogColors {
 /// Single source for the width contract every screen shares:
 /// - narrow (< [narrowBreakpoint], 360dp): bottom bar goes icon-only
 ///   (labels off, tooltips carry the words), card padding drops
-///   [cardPadding] → [cardPaddingNarrow], `StudentCard` round trails wrap.
+///   [cardPadding] → [ProxSpacing.md], `StudentCard` round trails wrap.
 /// - wide (≥ [wideBreakpoint], 600dp): list screens gain a max content
 ///   width ([ProxSpacing.maxContentWidth]) and center via `ConstrainedBox`
 ///   instead of stretching edge-to-edge — no bespoke landscape path
@@ -396,7 +398,6 @@ abstract final class ProxLayout {
 ///
 /// Canonical family is [family] (`Inter`, already bundled in pubspec with
 /// exactly the 400/500/600 cuts this scale needs).
-/// still pairs Space Grotesk display + Inter body with Bold 700 cuts.
 /// `ProxType` declares the spec scale for all NEW components; the legacy
 /// textTheme is untouched by Foundation (flipping it now would restyle
 /// every screen) and consolidates during the Shared-components section.
@@ -1127,4 +1128,21 @@ abstract final class ProxIdentity {
     Color(0xFF5B6270),
     Color(0xFF0E7C9E),
   ];
+}
+
+/// Camera capture overlay paints (feed-relative, brightness-independent).
+/// Defined here so the design-token guard tracks every raw hex color.
+abstract final class ProxCaptureTokens {
+  /// Idle guidance wheel chrome (cool blue).
+  static const Color wheelIdle = Color(0xFF5B8CFF);
+
+  /// Whisper scrim over the live camera feed (transparent -> 25% black).
+  static const LinearGradient captureScrim = LinearGradient(
+    begin: Alignment.topCenter,
+    end: Alignment.bottomCenter,
+    colors: [Color(0x00000000), Color(0x40000000)],
+  );
+
+  /// Flat dark pill behind capture prompt copy on bright feeds (45% black).
+  static const Color promptPillFill = Color(0x73000000);
 }

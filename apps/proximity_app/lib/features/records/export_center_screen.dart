@@ -19,6 +19,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:proximity_ble/ble.dart';
 import 'package:proximity_storage/storage.dart';
+import 'records_isolate.dart' show buildMatrixCsvIsolate;
 
 import '../../core/auth.dart';
 import '../../core/device_store.dart';
@@ -152,7 +153,7 @@ class _ExportCenterScreenState extends ConsumerState<ExportCenterScreen> {
     if (sel.isEmpty || !mounted) return;
     final acct = ref.read(accountProvider).valueOrNull;
     final csv = withExportHeader(
-      buildDateRangeMatrix(sel),
+      await buildMatrixCsvIsolate(sel),
       profName: (acct?.displayName ?? '').trim(),
       className: widget.courseName,
       profEmail: (acct?.email ?? '').trim(),
@@ -160,6 +161,7 @@ class _ExportCenterScreenState extends ConsumerState<ExportCenterScreen> {
     final label =
         sel.length == 1 ? _sessionLabel(sel.first) : '${sel.length} sessions';
     BleLog.log('NAV', 'export ${widget.courseName} → selected $label');
+    if (!mounted) return;
     await showCsvPreviewDialog(
       context,
       title: '${widget.courseName} · $label',
@@ -194,7 +196,7 @@ class _ExportCenterScreenState extends ConsumerState<ExportCenterScreen> {
     setState(() => _rangeError = null);
     final acct = ref.read(accountProvider).valueOrNull;
     final csv = withExportHeader(
-      buildDateRangeMatrix(inRange),
+      await buildMatrixCsvIsolate(inRange),
       profName: (acct?.displayName ?? '').trim(),
       className: widget.courseName,
       profEmail: (acct?.email ?? '').trim(),
@@ -290,6 +292,8 @@ class _ExportBody extends ConsumerWidget {
     final tapSelect = !kIsWeb;
     final selecting = controller.selecting && !kIsWeb;
     final rangeErr = rangeError;
+    // Hoisted course union: was recomputed per row (O(N²) on every build).
+    final union = courseRoster(sessions).length;
     // Floating Export date range docked above the nav bar (same pattern
     // as the course overview's floating Review & export dock). Hidden
     // while the selection toolbar owns the bottom edge. List bottom
@@ -370,8 +374,7 @@ class _ExportBody extends ConsumerWidget {
                               // overview: callers differ only in title
                               // + tap behavior, never in card chrome.
                               final partial = partialCountOf(
-                                  session.windows, session.allEmails);
-                              final union = courseRoster(sessions).length;
+                                  session.windows, session.rosterEmails);
                               final absent =
                                   (union - session.presentCount - partial)
                                       .clamp(0, 1 << 30);

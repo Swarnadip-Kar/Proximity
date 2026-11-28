@@ -1,6 +1,6 @@
 // LogDrawer — the contextual quick-peek system-log drawer (§4.5).
 //
-// Data contract unchanged (`BleLog` stream, same tags, 500-entry ring —
+// Data contract unchanged (`BleLog` stream, same tags, 50k-entry ring —
 // restyle only):
 // - Collapsible drawer from the bottom edge: peek ~30% of screen
 //   ([showLogDrawer] uses `initialChildSize: 0.3`), draggable to full
@@ -31,6 +31,7 @@ import 'package:proximity_ble/ble.dart';
 import '../design/tokens.dart';
 import '../features/debug/debug_log_screen.dart';
 import 'log_category.dart';
+import 'log_filter.dart';
 
 /// Opens the log drawer (peek ~30%, draggable full). Tag selection made
 /// here carries into `Expand`.
@@ -142,6 +143,7 @@ class _LogDrawerContentState extends State<LogDrawerContent> {
 
   final List<BleLogEntry> _entries = [];
   final List<BleLogEntry> _pending = [];
+  int _dropped = 0;
   StreamSubscription<BleLogEntry>? _sub;
   Timer? _flush;
 
@@ -150,6 +152,10 @@ class _LogDrawerContentState extends State<LogDrawerContent> {
 
   /// Empty = show all tags.
   late final Set<String> _only = {...?widget.initialTags};
+
+  /// View density: quiet (default, BLE/MESH hidden) vs all (everything).
+  /// An explicit tag selection always wins over the mode.
+  var _mode = LogViewMode.quiet;
 
   @override
   void initState() {
@@ -162,6 +168,13 @@ class _LogDrawerContentState extends State<LogDrawerContent> {
     );
     _sub = BleLog.stream.listen((e) {
       if (!mounted) return;
+      // Storm cap: drawer buffers at most 200 pending lines per flush;
+      // older lines drop with a counter instead of growing unbounded and
+      // janking the 500ms flush on old phones.
+      if (_pending.length >= 200) {
+        _pending.removeAt(0);
+        _dropped++;
+      }
       _pending.add(e);
       _flush ??= Timer(_flushEvery, _applyPending);
     });
@@ -198,9 +211,25 @@ class _LogDrawerContentState extends State<LogDrawerContent> {
     });
   }
 
-  List<BleLogEntry> get _visible => _only.isEmpty
-      ? _entries
-      : _entries.where((e) => _only.contains(e.tag)).toList();
+  List<BleLogEntry> get _filtered => filterLogEntries(
+        _entries,
+        only: _only,
+        mode: _mode,
+        mutedTags: BleLog.mutedTags,
+      );
+
+  /// Render window over [_filtered] (the 50k ring never renders whole).
+  List<BleLogEntry> get _visible {
+    const renderCap = 500;
+    final all = _filtered;
+    return all.length > renderCap
+        ? all.sublist(all.length - renderCap)
+        : all;
+  }
+
+  /// True while the quiet default applies (no inclusive chip selection
+  /// and the Quiet mode is armed).
+  bool get _quiet => _only.isEmpty && _mode == LogViewMode.quiet;
 
   void _toggleTag(String tag) {
     setState(() {
@@ -223,19 +252,22 @@ class _LogDrawerContentState extends State<LogDrawerContent> {
     // (replacing would eat the tab root), so close the sheet first, then
     // push — back still goes tab-ward in a single step. Named via
     // settings (same `debug/log` as the route table) while carrying the
-    // drawer's tag selection via constructor — no table change needed.
+    // drawer's tag selection + view mode via constructor — no table change
+    // needed.
     // The Navigator is captured before the close (the sheet subtree
     // unmounts under it).
     final tags = Set<String>.of(_only);
+    final showAll = _mode == LogViewMode.all;
     final nav = Navigator.of(context);
     widget.onClose?.call();
     nav.push(
       MaterialPageRoute(
         settings: RouteSettings(
           name: 'debug/log',
-          arguments: {'initialTags': tags.toList()},
+          arguments: {'initialTags': tags.toList(), 'showAll': showAll},
         ),
-        builder: (_) => DebugLogScreen(initialTags: tags),
+        builder: (_) =>
+            DebugLogScreen(initialTags: tags, initialShowAll: showAll),
       ),
     );
   }
@@ -288,7 +320,13 @@ class _LogDrawerContentState extends State<LogDrawerContent> {
                   ),
                 ),
                 Text(
-                  '${visible.length} of ${_entries.length}',
+                  _dropped > 0
+                      ? '${visible.length} of ${_filtered.length} (+$_dropped dropped)'
+                      : _quiet
+                          ? '${visible.length} of ${_filtered.length} · BLE, MESH hidden'
+                          : _only.isEmpty
+                              ? '${visible.length} of ${_filtered.length} · all incl. BLE, MESH'
+                              : '${visible.length} of ${_filtered.length}',
                   style: ProxType.caption(color: c.contentSecondary),
                 ),
                 TextButton(
@@ -335,9 +373,27 @@ class _LogDrawerContentState extends State<LogDrawerContent> {
                   padding:
                       const EdgeInsets.only(right: ProxSpacing.xs),
                   child: FilterChip(
+                    label: const Text('Quiet'),
+                    tooltip: 'All except BLE/MESH radio chatter',
+                    selected:
+                        _only.isEmpty && _mode == LogViewMode.quiet,
+                    onSelected: (_) => setState(() {
+                      _only.clear();
+                      _mode = LogViewMode.quiet;
+                    }),
+                  ),
+                ),
+                Padding(
+                  padding:
+                      const EdgeInsets.only(right: ProxSpacing.xs),
+                  child: FilterChip(
                     label: const Text('All'),
-                    selected: _only.isEmpty,
-                    onSelected: (_) => setState(_only.clear),
+                    tooltip: 'Everything, including BLE/MESH',
+                    selected: _only.isEmpty && _mode == LogViewMode.all,
+                    onSelected: (_) => setState(() {
+                      _only.clear();
+                      _mode = LogViewMode.all;
+                    }),
                   ),
                 ),
                 for (final tag in ProxLogTags.all)

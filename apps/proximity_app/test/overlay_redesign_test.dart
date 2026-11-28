@@ -1,7 +1,7 @@
 // Overlay redesign contracts (PRODUCT-OWNER OVERRIDE 2026-09-10 — see
 // INTEGRATION_LOG.md `## Overlay redesign`): fullscreen preview, exactly
-// three overlay elements (slim top progress bar, single oval + beacon, one
-// prompt), both consumers render them, auto-capture driver semantics
+// three overlay elements (bottom filling progress bar, single oval +
+// beacon, one prompt), both consumers render them, auto-capture driver semantics
 // untouched (pinned by enroll_guided + student_driver suites, not here).
 // NOTE (2026-09-10 `## Face-check single-shot`, tester-directed): mark/face
 // is now single-shot — static oval + one look-at-the-camera line only (no
@@ -14,9 +14,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:proximity_app/core/auth.dart';
 import 'package:proximity_app/core/device_store.dart';
 import 'package:proximity_app/core/enrollment.dart';
+import 'package:proximity_app/core/security/user_presence.dart';
 import 'package:proximity_app/core/security/integrity.dart';
 import 'package:proximity_app/design/app_theme.dart';
-import 'package:proximity_app/design/tokens.dart';
 import 'package:proximity_app/features/face_identity/device_key.dart';
 import 'package:proximity_app/features/face_identity/face_verifier.dart';
 import 'package:proximity_app/features/face_identity/pose_gate.dart';
@@ -37,6 +37,7 @@ Future<EnrollmentController> _keyReady() async {
     store: InMemoryDeviceStore(),
     verifier: FakeFaceVerifier(),
     deviceKey: FakeDeviceKey(),
+    presenceGate: FakePresenceGate(),
   );
   await ctl.signIn();
   await ctl.generateKey();
@@ -115,7 +116,8 @@ void main() {
   });
 
   group('CaptureOverlay three elements', () {
-    testWidgets('bar + oval + one prompt, bar pinned top', (t) async {
+    testWidgets('bar + oval + one prompt, bar fills the bottom edge',
+        (t) async {
       await t.pumpWidget(_app(const CaptureOverlay(
         progress: 0.4,
         currentAngle: 1,
@@ -125,21 +127,25 @@ void main() {
       expect(find.byType(LinearProgressIndicator), findsOneWidget);
       expect(find.byType(CustomPaint), findsWidgets);
       expect(find.text(captureGuidePrompt), findsOneWidget);
-      // Placement: bar above the oval center, prompt below it.
+      // Placement: edge-to-edge filling gauge along the preview bottom,
+      // prompt above the oval. Still overlay-only (inside the Stack).
       final overlayBox =
           t.getRect(find.byType(CaptureOverlay).first);
       final barRect = t.getRect(find.byType(LinearProgressIndicator));
       final promptRect = t.getRect(find.text(captureGuidePrompt));
-      expect(barRect.top - overlayBox.top, lessThanOrEqualTo(24));
-      expect(barRect.center.dy, lessThan(overlayBox.center.dy));
-      expect(promptRect.center.dy, greaterThan(overlayBox.center.dy));
+      expect(barRect.left, moreOrLessEquals(overlayBox.left, epsilon: 1));
+      expect(barRect.right, moreOrLessEquals(overlayBox.right, epsilon: 1));
+      expect(barRect.bottom,
+          moreOrLessEquals(overlayBox.bottom, epsilon: 1));
+      expect(promptRect.center.dy, lessThan(overlayBox.center.dy));
       // Slim bar.
       expect(barRect.height, lessThanOrEqualTo(8));
-      // Pill radius token on the bar clip, no raw colors anywhere new.
-      final clip = t.widget<ClipRRect>(find.ancestor(
-          of: find.byType(LinearProgressIndicator),
-          matching: find.byType(ClipRRect)));
-      expect(clip.borderRadius, ProxRadii.chipRadius);
+      // No pill clip anymore: full-bleed gauge, no rounded ends.
+      expect(
+          find.ancestor(
+              of: find.byType(LinearProgressIndicator),
+              matching: find.byType(ClipRRect)),
+          findsNothing);
       await t.pumpWidget(const SizedBox());
     });
 
@@ -260,7 +266,7 @@ void main() {
       expect(find.byType(CaptureOverlay), findsOneWidget);
       expect(find.byType(LinearProgressIndicator), findsOneWidget);
       // Exactly one prompt instance (overlay-owned; bottom bar empty).
-      expect(find.text(enrollCapturePrompt), findsOneWidget);
+      expect(find.text(enrollTargetPrompt('down')), findsOneWidget);
       // Full-bleed: no Center wrapper between overlay and Expanded.
       expect(
           find.ancestor(

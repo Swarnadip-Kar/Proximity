@@ -5,10 +5,13 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:proximity_app/core/sync/device_hardware_id.dart';
+
 import 'package:proximity_app/core/auth.dart';
 import 'package:proximity_app/core/cloud_sync.dart';
 import 'package:proximity_app/core/device_store.dart';
 import 'package:proximity_app/core/enrollment.dart';
+import 'package:proximity_app/core/security/user_presence.dart';
 import 'package:proximity_app/core/security/integrity.dart';
 import 'package:proximity_app/design/app_theme.dart';
 import 'package:proximity_app/features/face_identity/device_key.dart';
@@ -72,6 +75,7 @@ List<Override> _enrollOverrides({
           store: store,
           verifier: FakeFaceVerifier(),
           deviceKey: FakeDeviceKey(),
+          presenceGate: FakePresenceGate(),
           cloud: cloud,
           // enrollFace measures liveness: scripted pass (liveness itself
           // is pinned in enroll_liveness_gate_test.dart).
@@ -93,6 +97,15 @@ class _CleanProbe implements IntegrityProbe {
 }
 
 void main() {
+  // Hardware id has no native side in tests (and its channel deadlines
+  // freeze under FakeAsync): never touch the real reader here.
+  setUp(() {
+    HardwareDeviceIds.source = () async => '';
+  });
+  tearDown(() {
+    HardwareDeviceIds.source = getStableHardwareDeviceId;
+  });
+
   // Clean integrity verdict for generateKey; restored afterwards so
   // probe-sensitive suites keep the real probe.
   setUp(() => IntegrityGate.probe = const _CleanProbe());
@@ -110,6 +123,7 @@ void main() {
               store: ref.watch(deviceStoreProvider),
               verifier: FakeFaceVerifier(),
               deviceKey: FakeDeviceKey(),
+              presenceGate: FakePresenceGate(),
             ),
           ),
         ],
@@ -452,6 +466,65 @@ void main() {
       debugDefaultTargetPlatformOverride = null;
       expect(find.textContaining('needs the mobile app'), findsOneWidget);
       expect(find.byType(MobileOnlyGuidanceScreen), findsNothing);
+    });
+  });
+
+  group('setup sections read once per account, locked shows retry', () {
+    Widget sectionApp(
+        Future<StoredEnrollment?> Function() loader, ThemeData theme) {
+      return ProviderScope(
+        overrides: [
+          authServiceProvider.overrideWithValue(FakeAuthService(_b)),
+          cloudSyncProvider.overrideWithValue(FakeCloudSync()),
+          deviceStoreProvider.overrideWithValue(InMemoryDeviceStore()),
+        ],
+        child: MaterialApp(
+          theme: theme,
+          home: Scaffold(
+            body: DeviceKeySection(loadEnrollment: loader, account: _b),
+          ),
+        ),
+      );
+    }
+
+    testWidgets('parent rebuilds never re-fire the gated read', (t) async {
+      // Inline-future shape used to prompt once per rebuild (the phantom
+      // second prompt): the section must read once per account, full stop.
+      var calls = 0;
+      Future<StoredEnrollment?> loader() async {
+        calls++;
+        return null;
+      }
+
+      await t.pumpWidget(sectionApp(loader, ThemeData.light()));
+      await t.pumpAndSettle();
+      expect(calls, 1);
+      // Unrelated ancestor rebuild (theme flip): same account memo key,
+      // so the loader must NOT run again.
+      await t.pumpWidget(sectionApp(loader, ThemeData.dark()));
+      await t.pumpAndSettle();
+      expect(calls, 1);
+      expect(t.takeException(), isNull);
+    });
+
+    testWidgets('locked store shows retry, never the no-key note',
+        (t) async {
+      // A failed read used to surface as "no enrollment on file": the
+      // section must show an explicit retry instead.
+      Future<StoredEnrollment?> loader() =>
+          Future<StoredEnrollment?>.error(
+              StateError('Secure storage is temporarily unreadable — try again.'));
+      await t.pumpWidget(sectionApp(loader, ThemeData.light()));
+      await t.pumpAndSettle();
+      expect(find.text('Retry unlock'), findsOneWidget);
+      expect(find.textContaining('No student key'), findsNothing);
+      // Retry re-reads and the lock UI persists honestly — never flips
+      // to the no-key note on a second failure.
+      await t.tap(find.text('Retry unlock'));
+      await t.pumpAndSettle();
+      expect(find.text('Retry unlock'), findsOneWidget);
+      expect(find.textContaining('No student key'), findsNothing);
+      expect(t.takeException(), isNull);
     });
   });
 }

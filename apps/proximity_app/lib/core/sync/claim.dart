@@ -9,6 +9,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:ed25519_edwards/ed25519_edwards.dart' as ed;
+import 'package:proximity_ble/ble.dart';
 
 import '../security/revocation_cache.dart';
 import 'store/record_helpers.dart';
@@ -77,6 +78,15 @@ class StudentDeviceDoc {
   /// deviceId reclaims instantly); never a sole identity signal (Gmail
   /// auth + fresh face + fresh HW key still gate every claim).
   final String deviceId;
+
+  /// Last SAVED face re-scan stamp, UTC epoch millis (0 = never rescanned).
+  /// Mirrors StoredEnrollment.lastFaceRescanAtMillis server-side so a
+  /// clear-data / reinstall cannot wipe the 30-day face quota (local-only
+  /// stamps were bypassed by reinstalling). Stamped on every non-first
+  /// claim (any successful face save replaces the template); first bind
+  /// leaves 0 so one reinstall stays free, then the quota applies.
+  /// Additive: pre-upgrade docs read 0 (allowed once).
+  final int lastFaceRescanAtMillis;
   const StudentDeviceDoc(
       {required this.email,
       required this.uid,
@@ -101,7 +111,8 @@ class StudentDeviceDoc {
       this.integrityFlag = '',
       this.appAttestRawHex = '',
       this.appAttestCredKeyHex = '',
-      this.deviceId = ''});
+      this.deviceId = '',
+      this.lastFaceRescanAtMillis = 0});
 }
 
 /// Minimum gap between two different-device enrollments of one Gmail.
@@ -115,8 +126,11 @@ const kStudentMoveCooldown = Duration(days: 30);
 /// account every 30 days. Same duration as [kStudentMoveCooldown] but a
 /// SEPARATE rule (device moves vs face-template replaces): changing one
 /// must never change the other, hence the separate constant even though
-/// both are currently 30 days. Enforced locally on the rescan-SAVE path
-/// only (see EnrollmentController.upload); no claim/rules/server change.
+/// both are currently 30 days. Enforced on the rescan-SAVE path
+/// (see EnrollmentController.upload) against max(local, server) stamps —
+/// the server stamp ([StudentDeviceDoc.lastFaceRescanAtMillis]) survives
+/// clear-data/reinstall so the quota cannot be wiped locally. No
+/// rules-verdict change (type-lock only).
 const kFaceRescanCooldown = Duration(days: 30);
 
 /// Lost-phone exemption window: when the STORED binding's last-seen is
@@ -489,6 +503,55 @@ class ClaimWrite {
       required this.moveCount});
 }
 
+/// Pre-claim shaped verdict shared by the enroll upload pre-check and the
+/// entry registration gate: the install-denial evidence rule (denied
+/// install-doc read after a clean own-doc read proves another Gmail holds
+/// this install) plus the same-phone reclaim evidence. Pure — the
+/// misleading-cooldown bug class lives here: every caller MUST thread
+/// [localDeviceId] through, or same-phone reinstalls refuse before the
+/// reclaim-capable transaction is ever reached.
+StudentClaimResult evaluateStudentClaimWithEvidence({
+  required String localInstallId,
+  required StudentDeviceDoc? binding,
+  required String? installEmail,
+  required String email,
+  String localDeviceId = '',
+  bool installDenied = false,
+  DateTime? now,
+}) {
+  final preVerdict = evaluateStudentClaim(
+      localInstallId: localInstallId,
+      binding: binding,
+      installEmail: installEmail,
+      email: email,
+      localDeviceId: localDeviceId,
+      now: now);
+  return installDenied && preVerdict.ok
+      ? const StudentClaimResult(StudentClaim.installConflict)
+      : preVerdict;
+}
+
+/// One-line field diagnosis for cooldown refusals (prefix-only, no PII):
+/// tells a stale-install from a missing/rotated hardware id at a glance.
+/// No-op unless [verdict] is cooldownBlocked (rare, always worth one line).
+void logCooldownFacts({
+  required StudentClaimResult verdict,
+  required String localInstallId,
+  required StudentDeviceDoc? binding,
+  required String localDeviceId,
+}) {
+  if (verdict.claim != StudentClaim.cooldownBlocked) return;
+  String short(String s) =>
+      s.length <= 8 ? (s.isEmpty ? '∅' : s) : '${s.substring(0, 8)}…';
+  final stored = (binding?.deviceId ?? '').trim();
+  final local = localDeviceId.trim();
+  BleLog.log('SYNC',
+      'cooldown-blocked: install local=${short(localInstallId)} bound=${short(binding?.installId ?? '')} '
+      'storedDevice=${stored.isEmpty ? 'absent' : 'present'} '
+      'localDevice=${local.isEmpty ? 'absent' : 'present'} '
+      'match=${stored.isNotEmpty && local.isNotEmpty && stored == local}');
+}
+
 ClaimWrite resolveStudentClaimWrite({
   required StudentDeviceDoc doc,
   required String installId,
@@ -605,19 +668,30 @@ void clearInstallIdCacheForTest() => _cachedInstallId = null;
 Future<String> getOrCreateInstallId(DeviceStore store) async {
   final cached = _cachedInstallId;
   if (cached != null && isValidInstallId(cached)) return cached;
+  String? existing;
   try {
-    final existing = await store.readInstallId();
-    if (existing != null &&
-        existing.isNotEmpty &&
-        isValidInstallId(existing)) {
-      _cachedInstallId = existing;
-      return existing;
-    }
-  } catch (_) {}
+    existing = await store.readInstallId();
+  } catch (_) {
+    // Unknown (never empty): the id may exist — minting a fresh one here
+    // would fork the device identity (phantom move, orphaned faceId).
+    // Callers park instead.
+    rethrow;
+  }
+  if (existing != null &&
+      existing.isNotEmpty &&
+      isValidInstallId(existing)) {
+    _cachedInstallId = existing;
+    return existing;
+  }
   final id = newInstallId();
-  try {
-    await store.writeInstallId(id);
-  } catch (_) {}
+  // Durability gate: an id that never persisted must never be cached or
+  // claimed with — every fresh id reads as "another device" downstream,
+  // so a swallowed write here turns one failed save into perpetual
+  // cooldown confusion (plus a restamped move clock on every reclaim).
+  // Throw honestly instead: callers surface retry copy
+  // (upload/generate/enrollFace fail with copy; entryStudentGate treats
+  // throws as unknown-stay-put, per its contract).
+  await store.writeInstallId(id);
   _cachedInstallId = id;
   return id;
 }

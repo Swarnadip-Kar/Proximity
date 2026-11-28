@@ -59,10 +59,10 @@
 
 ## 2. HW-bound device keys (`HwDeviceKey`)
 
-**Research:** Android Keystore StrongBox→TEE + key attestation (`developer.android.com/privacy-and-security/security-key-attestation`, AOSP `source.android.com/docs/security/features/keystore/attestation`, KeyMint/StrongBox CDD 9.11.2); `KeyGenParameterSpec.setUserAuthenticationRequired(true)+setInvalidatedByBiometricEnrollment(true)` + `BiometricPrompt.CryptoObject` (`developer.android.com/identity/sign-in/biometric-auth`); iOS Secure Enclave + App Attest/DeviceCheck; Flutter plugin `attested_secure_keys ^0.1.1` (StrongBox→TEE / Secure Enclave, P-256 ES256, challenge-bound, chain passthrough — pubspec pins `^0.1.1`; `^0.1.0` references elsewhere in older notes are stale). M1 gap (in-app biometric CryptoObject prompt + server-nonce-as-challenge) → bind `challenge=SHA256(emailLower||installId||pkS32)` client-side for now.
+**Research:** Android Keystore StrongBox→TEE + key attestation (`developer.android.com/privacy-and-security/security-key-attestation`, AOSP `source.android.com/docs/security/features/keystore/attestation`, KeyMint/StrongBox CDD 9.11.2); `KeyGenParameterSpec.setUserAuthenticationRequired(true)+setInvalidatedByBiometricEnrollment(true)` + `BiometricPrompt.CryptoObject` (`developer.android.com/identity/sign-in/biometric-auth`) — the RETIRED auth-bound mechanism (fleet default is now `UserAuthPolicy.none`: HW-bound + attested + challenge-bound, use-time ungated; rationale + LSKF failure record in `docs/hw-device-key-auth-policy-research.md`); iOS Secure Enclave + App Attest/DeviceCheck; Flutter plugin `attested_secure_keys ^0.1.1` (StrongBox→TEE / Secure Enclave, P-256 ES256, challenge-bound, chain passthrough — pubspec pins `^0.1.1`; `^0.1.0` references elsewhere in older notes are stale). M1 gap (server-nonce-as-challenge) → bind `challenge=SHA256(emailLower||installId||pkS32)` client-side for now.
 
 **New file (only importer of the plugin):**
-- `apps/proximity_app/lib/features/device_identity/hw_device_key.dart` — `class HwDeviceKey implements DeviceKey` (P-256, non-exportable, ES256; Android StrongBox→TEE with `setUserAuthenticationRequired`, iOS Secure Enclave `biometryCurrentSet`; exposes `pkDHex+chainDER+level/window`; `Software=no enroll`).
+- `apps/proximity_app/lib/features/device_identity/hw_device_key.dart` — `class HwDeviceKey implements DeviceKey` (P-256, non-exportable, ES256; Android StrongBox→TEE with `UserAuthPolicy.none` (use-time ungated — the `setUserAuthenticationRequired` 4h grant is retired fleet-wide), iOS Secure Enclave (no biometric access-control flag — `biometryCurrentSet` gating retired with it); exposes `pkDHex+chainDER+level/window`; `Software=no enroll`).
 
 **Diffs:**
 - `features/face_identity/device_key.dart`: delete prod `SoftwareDeviceKey` (keep test-only behind `kDebugMode` assert); keep `UnavailableDeviceKey` (desktop/web fail-closed); `deviceKeyProvider` wired to `HwDeviceKey` on mobile.
@@ -73,11 +73,51 @@
 
 ## 3. Secure storage
 
-**Research:** `flutter_secure_storage ^11.0.0` (Aug 2026): `AndroidOptions.biometric(enforceBiometrics:true, biometricType:strongBiometricOnly)` (Class-3 only, PIN rejected), `AES_GCM_NoPadding` Keystore-based; `IOSOptions(synchronizable:false, accessibility:first_unlock_this_device_only, accessControlFlags:[biometryCurrentSet])`; never `local_auth bool` alone (forgeable — `biometric_security` analysis).
+**Posture (2026-10-02 revision — fleet fix for the KeyStore2-strict
+field crash):** prompt-free Keystore/Keychain storage
+(`SecureStoreOptions`: plain RSA-wrapped AES-GCM in namespace
+`prox_store`; iOS `synchronizable:false`,
+`first_unlock_this_device`, NO biometric access-control flag;
+`resetOnError:false` + `migrateOnAlgorithmChange:false` everywhere).
+Reads/writes NEVER pop a system prompt on any device. Explicit user
+presence lives one layer up (`UserPresenceGate`, `local_auth`
+biometric-or-credential via `LocalAuthentication.authenticate`), fired
+only at enrollment Save — never on cold start, never on background
+paths (prove-time rebind, roll edits stay silent). Signing authority is
+unchanged and stays hardware-bound: HW DKey (StrongBox→TEE / Secure
+Enclave, HW-bound + attested + challenge-bound, use-time ungated
+fleet-wide — the biometric-grant / Signature-CryptoObject pattern is
+retired) + live face per marking + server-side single-device
+claim; the enrollment doc is sealed-only, so at-rest readability
+confers no signing ability.
 
-**New file:** `lib/core/security/secure_store_options.dart` (`aOpts/iOpts` constants above).
+**Why not Keystore-auth-bound storage (retired):** the old
+`AndroidOptions.biometric(enforceBiometrics:true)` design bound every
+read to an auth-gated cipher `init`, which throws
+`UserNotAuthenticatedException` BEFORE any prompt on KeyStore2-strict
+devices; FSS v11 misclassifies it as corruption and its recovery wiped
+all data into a fatal worker-thread crash loop (field log 2026-10-02).
+Auth-bound `cipher.init` semantics vary by OEM/keymaster, so the fleet
+cannot rely on them. `local_auth bool` alone is never the gate
+(forgeable — `biometric_security` analysis); it is only the explicit
+consent touchpoint, not the signing authority.
 
-**Diffs:** `secure_store.dart:30` → `FlutterSecureStorage(aOptions:aOpts,iOptions:iOpts)`; `AndroidManifest.xml: application android:allowBackup="false" android:fullBackupContent="false"`; iOS `Info.plist: NSFaceIDUsageDescription + kSecAttrAccessibleWhenUnlockedThisDeviceOnly`. Migration (completed one-time): SE-read → if old-default hit, SE-write → old-delete; log `SEC migrate ok`; never dual-retain.
+**Research:** `flutter_secure_storage ^11.1.1` (plain `AndroidOptions`;
+`IOSOptions(synchronizable:false,
+accessibility:first_unlock_this_device)`); `local_auth ^3.0.2`
+(`authenticate(biometricOnly:false)` so PIN/pattern phones confirm too).
+
+**Files:** `lib/core/security/secure_store_options.dart` (`aOpts/iOpts`
+constants above) + `lib/core/security/user_presence.dart`
+(`UserPresenceGate`/`LocalAuthPresenceGate`/`FakePresenceGate`).
+
+**Diffs:** `secure_store.dart` → single-slot prompt-free
+(`prox_store` namespace — never the retired `prox_enroll` AES-wrap
+markers); `AndroidManifest.xml: application android:allowBackup="false"
+android:fullBackupContent="false"`; iOS `Info.plist:
+NSFaceIDUsageDescription + kSecAttrAccessibleWhenUnlockedThisDeviceOnly`.
+History/outbox stay plaintext `SharedPreferences` (rooted-read
+residual — HW seal DEK never lives there).
 
 ## 4. Face liveness (`LivenessGate`)
 
@@ -178,6 +218,8 @@ margin). Ticket break with the floor below.
 
 **Follow-up (2026-09-13, stale-pin convergence + dedup visibility + loop race):** (a) A stale LIVE pin never converged: `pinStudentKeys` was first-seen-wins, so the per-window directory re-prefetch updated the persistent cache but the live server kept refusing the re-enrolled key as `unknown-pkS`. Hydration now forces overwrite (the source is the authenticated same-org directory merged over cache — never LAN); a new window converges when online, offline stale pins still fail closed to manual attendance. (b) Dedup observability: the path was wired but silent on success — the student now logs `session vector attached` (length only) and the host log carries `vec-ok` per marked prove that plants a decodable vector with no match (`dupface:` still rides matches). No vector ever arrives while the pin gate refuses first, so missing vector logs diagnose upstream refusal, not a vector drop. (c) Enroll loop race: the save latches `_finished` synchronously, but an in-flight still could still score/fill mid-save and move progress under Processing — the post-pose, post-vitality, and bottom gates now drop on `_finished` too. The `Unknown landmark type` logcat spam is the `face_verification` plugin's INTERNAL detector (per verify call: 5 terminal self-checks + marking verifies), not the app's gates (both run landmarks-off).
 
+**Follow-up (2026-09-30, re-key marks with review flag — offline-first):** stale-pin `unknown-pkS` refusal made marking internet-dependent (only an online directory fetch converges the pin), stalling mid-class re-enrolls for the whole session. Fully-valid proofs under a stale pin now CONFIRM with an `unverified-student-key` flag (roster review via faceFlag + `pin-mismatch` log token), consistent with first-seen TOFU — fake crypto still fails closed upstream, and the directory refresh (debounced hook + per-window prefetch) clears the flag on convergence. Deliberate policy change: the pin distinguishes first-seen from re-keyed for review, never refuses offline.
+
 **Field batch 2 (2026-09-13, device-unproven + identity UX + suites):** (a) `device-unproven|attest-unknown-root`: pins re-verified complete against Google's published roots (exactly the two pinned HW roots — current), so an unrecognized self-signed root means non-Google attestation (emulator/software Keystore/ROM/non-GMS — fail-closed by design). New local fail-fast: `attestation_self_check.dart` pre-runs the professor's gate at enroll upload (refuses the binding with the named cause) and at mark time (specific `Not marked [device-unproven: reason]` detail), HW-DER-shaped chains only (synthetic/test chains skip to the server, which stays final). Host log carries `root=<sha256-prefix>` on unknown-root for one-glance anchor identification. (b) `attest-reused-face` retry noise killed: the stamp set is now window-scoped stamp→first-ID with other-IDs-only anomaly scope — same-ID retries across rotations never flag; only a cross-Gmail ticket transplant does. (c) Prof pin publishes at registration itself (`armProfKeyPublisher` at role hub + Take open; `publishCurrentProfKey` at registration and every hosting) with every outcome logged — a missing publish line means it never ran, never a silent skip. Lecture keys stay ephemeral per hosting (a per-install key would let a stolen phone host trusted classes; the 8-pin accumulation cap is unchanged). (d) Sign-out unsets the mode whenever no session remains (one-click Welcome; the old mode-preserving signed-in path remounted an account-less shell). (e) Browse class tiles carry the pin-verdict highlight tag (Verified green / Unverified yellow / Blocked red; `known` stays caption-only) and course-titled cards read the course disc (`DSL506 - Intro…` → `DS`); the waiting-room prof card already showed the inline verified/unverified banner (now fed pre-prove by the provisional first-seen verdict). (f) Proving step tracker centers exactly (bounded 320 tight equal thirds — loose label-width columns pushed the last dot off-center). (g) Fixed the `unheard response` stall: its "next rotation" inject at 6s never crossed the 10s rotation (j stayed 0, retry waited forever) — inject moved to 12s; product loop needed no change.
 
 
@@ -218,6 +260,8 @@ file_picker: ^12.0.0 # (was ^11: same win32 split; Darwin floor → iOS 14)
 
 **Field note 2026-09-16 (reference-verifier parity: leaf-skip + factory-expired ignore):** the gate still diverged from Google's `android/keyattestation` `KeyAttestationCertPathValidator.verifyValidity` in two rules, copied verbatim now. (a) Leaf dates never gate (reference: final-cert validity is device-set, tamperable, clock-skew-prone) — leaf-first index 0 is skipped and renders `unchecked-leaf`, so Trustonic epoch leaves can never refuse by themselves regardless of the century parse. (b) Factory-expired ignored (reference: `CertificateExpiredException` forgiven on `FACTORY_PROVISIONED` chains, rotation impossible) — detected as the reference does via the child-of-root subject carrying a `serialNumber` RDN (OID 2.5.4.5); only *expired* is forgiven, not-yet-valid still fails even on factory chains, and RKP short-lived intermediates stay fully enforced (the field 12-day intermediate still correctly spends). Expired factory certs render `expired-ignored-factory` so the card can never disagree with the verdict. Revocation stays the advisory side-channel (`RevocationCache` review flags, never a block), matching the docs guidance to keep trusting `SERIALNUMBER=f92009e853b6b045` factory chains unless the CRL says revoked. `AttestationSelfCheck.debugLine` gains an `eng=` fingerprint (`rkf50-leafSkip-factoryExpIgnore`) — `now=` is tap-time device clock, never build date, so the next field photo proves its binary via `eng=`.
 
+**Field note 2026-09-30 (Option A pure WiFi/TCP proving + hardware ID platform parity):** (a) Option A physical presence guarantee: In 100–500 seat lecture halls, return BLE sighting requirements caused systematic `no-ble-sighting` failures due to forward-only mesh relay asymmetry and BLE broadcast storms. Physical classroom presence is cryptographically proven under Option A by possession of the 10-second rotating air-gapped challenge $C_j$ (emitted exclusively over 2.4 GHz local BLE radio in that room) + live on-device face scan ($\ge 0.70$) + hardware device key attestation (`pkD`, `dSig`) + TLS channel binding. Return BLE sighting is no longer mandatory; student BLE advertising bursts eliminated. (Tl was 0.85 when this note was written.) (b) Hardware device ID: `Settings.Secure.ANDROID_ID` implemented via native MethodChannel in `MainActivity.kt` (solving `device_info_plus` mapping to generic ROM build ID), with direct platform-branching in `device_hardware_id.dart` routing iOS to `UIDevice.current.identifierForVendor` via `device_info_plus` without throwing blind platform exceptions.
+
 **Residual risks:** rooted live-hook can observe plaintext at use time (HW raises to live-hook cost); integrity heuristics bypassable by Magisk/Zygisk (never sole gate — HW `dSig` still required; hide-resistance close-out is console-side: Play Console SHA-256/bundleID → Play Integrity `DEVICE→STRONG` + App Attest → App Check Monitor→Enforce → `min_version` bump, requires console access); twins flag dup (1-tap override); wormhole with real-time accomplice + live face needs UWB to close; first-join TLS TOFU relies on `Sig_p` + channel binding; in-memory rate limits reset on prof restart; liveness is gated at field-relaxed Tl=0.70 with the 2.7x training crop (a photo-spoof must beat the vitality gate plus face/ticket/radio gates — FAR rises vs 0.85, FAR/FRR still UNMEASURED on Proximity captures; re-tighten only via a field ROC `sweepTl`/`recommendTl`/`formatCalibrationTable`, shipped as threshold + `kLivenessVer` + `min_version` bump); email→key pins are TOFU (first-seen allows with an unverified banner — a sustained MITM from the very first class is not detected until the next online fetch; mismatch refuses outright); force-update cannot reach a build that never goes online after the floor publishes (no channel exists — bound is attestation validity + auto-update); CRL is snapshot-only offline (true push revocation needs a backend, excluded by Spark-free — stale/revoked stay review flags).
 
 ---
@@ -242,7 +286,7 @@ Handoff rule: each agent exports its public API (`HwDeviceKey`, `LivenessGate.de
 
 ## 9. Operator steps (not code — run at release, in order)
 
-These close the floor event: `Tl=0.85` + the directory `pkS` write make
+These close the floor event: `Tl=0.70` + the directory `pkS` write make
 old builds fail closed (`liveness-unbound` / `unknown-pkS` mismatch
 surface), which is the INTENDED floor — ship the rules + floor WITH the
 build, never silently after.

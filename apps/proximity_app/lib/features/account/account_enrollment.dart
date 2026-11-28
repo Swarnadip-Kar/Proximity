@@ -98,15 +98,18 @@ class AccountEnrollmentSection extends ConsumerWidget {
 
 /// business addition; overrides the gap-2 read-only verdict).
 ///
-/// Flow: validate non-empty → uniqueness-check via the existing directory
-/// ID search scoped to org (`searchStudents(rollPrefix:, org:)`; an exact
-/// roll held by another Gmail → friendly "already held" copy, no overwrite)
-/// → write via the NEW `CloudSync.updateStudentRoll` (fake + firestore;
+/// Flow: validate non-empty → online check → uniqueness-check via the
+/// existing directory ID search scoped to org (an exact roll held by
+/// another Gmail → friendly "already held" copy, no save) → write via
+/// `CloudSync.updateStudentRoll` keyed by our own Gmail (fake + firestore;
 /// client-side only — production needs the rules deploy noted on that
-/// method; rules-denied → friendly error, never raw text) → on success
-/// update local enrollment roll ([EnrollmentController.updateLocalRoll]) +
-/// linked identity (+ the ID display reads both, so they stay consistent).
-/// Historical session rolls/names untouched by design.
+/// method; rules-denied writes → friendly error, never raw text) → on
+/// success update local enrollment roll ([EnrollmentController.updateLocalRoll])
+/// + linked identity (+ the ID display reads both, so they stay
+/// consistent). Fail-open lookup: when the directory itself is unreadable
+/// (rules-denied deployments), the save proceeds without the uniqueness
+/// check instead of stranding — the write is Gmail-keyed and overwrites
+/// nothing. Historical session rolls/names untouched.
 class AccountIdRow extends ConsumerStatefulWidget {
   final SignedAccount acct;
   const AccountIdRow({required this.acct, super.key});
@@ -153,7 +156,11 @@ class _AccountIdRowState extends ConsumerState<AccountIdRow> {
       final org = _myOrg(acct);
       // Uniqueness-check via the existing directory ID search, scoped to
       // org. Exact-roll match held by another Gmail → friendly copy, no
-      // overwrite. Self-match (same Gmail) is fine — it is our own row.
+      // save. Self-match (same Gmail) is fine — it is our own row.
+      // Fail-open: an unreadable directory (rules-denied deployments)
+      // skips the check and saves anyway — the write below is Gmail-keyed
+      // and overwrites nothing, so a blind directory must never strand
+      // the save (that was the reported bug).
       List<StudentDirectoryEntry> hits = const [];
       try {
         final online = cloud.available && await cloud.isOnline();
@@ -168,14 +175,7 @@ class _AccountIdRowState extends ConsumerState<AccountIdRow> {
         if (!mounted) return;
       } on StateError catch (e) {
         if (!mounted) return;
-        final msg = '$e'.replaceFirst('StateError: ', '');
-        if (isRulesDenialMessage(e.message)) {
-          setState(() => _status = e.message);
-        } else {
-          setState(() => _status = msg);
-        }
-        BleLog.log('SYNC', 'id edit directory check failed');
-        return;
+        BleLog.log('SYNC', 'id edit directory unreadable, saving without the uniqueness check ($e)');
       }
       final me = acct.email.toLowerCase();
       for (final h in hits) {
@@ -187,8 +187,8 @@ class _AccountIdRowState extends ConsumerState<AccountIdRow> {
           return;
         }
       }
-      // Cloud write via the new method (client-side only — see its docs
-      // for the rules-deploy requirement; denied → friendly, never raw).
+      // Cloud write keyed by our own Gmail (see its docs for the
+      // rules-deploy requirement; denied → friendly, never raw).
       try {
         await cloud.updateStudentRoll(emailLower: me, newRoll: want);
       } on StateError catch (e) {

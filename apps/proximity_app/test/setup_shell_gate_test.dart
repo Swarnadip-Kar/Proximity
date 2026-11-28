@@ -6,6 +6,8 @@
 // dead ends); enrolled students advance to Mark with no flow; the setup
 // flow itself still starts at the first incomplete step; records/mine
 // builds the records screen.
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -13,6 +15,8 @@ import 'package:proximity_app/core/auth.dart';
 import 'package:proximity_app/core/cloud_sync.dart';
 import 'package:proximity_app/core/device_store.dart';
 import 'package:proximity_app/core/enrollment.dart';
+import 'package:proximity_app/core/security/user_presence.dart';
+import 'package:proximity_app/core/sync/device_hardware_id.dart';
 import 'package:proximity_app/design/app_theme.dart';
 import 'package:proximity_app/features/account/account_screen.dart';
 import 'package:proximity_app/features/face_identity/device_key.dart';
@@ -172,6 +176,223 @@ void main() {
       }
     });
 
+    testWidgets(
+        'unknown account parks locked without pushing any flow', (t) async {
+      // Cold-start-after-update shape: Firebase has not restored the
+      // session yet, so the account reads null. The shell must NOT read
+      // that as unenrolled (that auto-pushes a phantom enrollment over
+      // an enrolled user); it parks locked on Accounts until the account
+      // listener re-resolves on arrival.
+      await t.pumpWidget(helpers.testScope(
+          signedOut: true,
+          home: MaterialApp(
+              theme: proxLightTheme(), home: const StudentShell())));
+      await t.pump();
+      for (var i = 0; i < 4; i++) {
+        await t.pump(const Duration(milliseconds: 500));
+      }
+
+      expect(find.byType(SetupFlowScreen), findsNothing);
+      expect(
+          find.byType(StudentAccountScreen).hitTestable(), findsOneWidget);
+      expect(
+          find.byType(StudentHomeScreen).hitTestable(), findsNothing);
+      // Drain stagger one-shots (stepped: lets each tick settle).
+      for (var i = 0; i < 4; i++) {
+        await t.pump(const Duration(milliseconds: 500));
+      }
+    });
+
+    testWidgets('resolving shows checking state, never silence',
+        (t) async {
+      // Slow store read (biometric-gated on device): while the resolve
+      // awaits it, the locked shell names the wait instead of parking
+      // dead. Answering empty then concludes unenrolled → flow pushes.
+      final store = _GatedEnrollStore();
+      await t.pumpWidget(helpers.testScope(
+          store: store,
+          home: MaterialApp(
+              theme: proxLightTheme(), home: const StudentShell())));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 100));
+      expect(find.text('Checking enrollment…'), findsOneWidget);
+      expect(find.byType(SetupFlowScreen), findsNothing);
+      // Resolve slot rides below the pages, just above the tab bar —
+      // never pushing the Account page down from the top.
+      expect(
+        t.getTopLeft(find.text('Checking enrollment…')).dy,
+        greaterThan(400),
+      );
+      store.gate.complete(null);
+      await t.pump();
+      for (var i = 0; i < 4; i++) {
+        await t.pump(const Duration(milliseconds: 500));
+      }
+      expect(find.text('Checking enrollment…'), findsNothing);
+      expect(find.byType(SetupFlowScreen), findsOneWidget);
+      // Drain stagger one-shots (stepped: lets each tick settle).
+      for (var i = 0; i < 4; i++) {
+        await t.pump(const Duration(milliseconds: 500));
+      }
+    });
+
+    testWidgets('role-held but unenrolled pushes setup directly',
+        (t) async {
+      // Deterministic single-slot reads: empty IS empty (no tier
+      // confusion), so a role cache that says student with no stored
+      // enrollment resolves unenrolled and pushes the setup flow —
+      // no inconclusive park, no phantom retry.
+      //
+      // The pushed flow's move gate awaits the real hardware-id channel
+      // (4s Timer never advances under FakeAsync): stub the injectable
+      // source like the claim suites do, reset afterwards.
+      HardwareDeviceIds.source = () async => '';
+      addTearDown(
+          () => HardwareDeviceIds.source = getStableHardwareDeviceId);
+      final store = InMemoryDeviceStore();
+      await store.writeRole({
+        'roles': 'student',
+        'email': 'student@example.com',
+        'uid': 'test-uid',
+        'displayName': 'Test User',
+        'lastMode': 'student',
+        'org': '',
+      });
+      await t.pumpWidget(helpers.testScope(
+          store: store,
+          home: MaterialApp(
+              theme: proxLightTheme(), home: const StudentShell())));
+      await t.pump();
+      for (var i = 0; i < 4; i++) {
+        await t.pump(const Duration(milliseconds: 500));
+      }
+      expect(find.byType(SetupFlowScreen), findsOneWidget);
+      expect(find.text('Couldn’t reach secure storage — try again.'),
+          findsNothing);
+      expect(t.takeException(), isNull);
+      // Drain stagger one-shots + the move-gate device-id timeout inside
+      // the pushed flow (stepped: lets each tick settle).
+      for (var i = 0; i < 8; i++) {
+        await t.pump(const Duration(milliseconds: 500));
+      }
+    });
+
+    testWidgets('transient store failure shows retry, pushes nothing',
+        (t) async {
+      // Unknown is never unenrolled: no flow, no silence — a visible
+      // banner whose Retry visibly re-attempts (reads climb, banner
+      // persists while the store keeps failing).
+      final store = _FailingEnrollStore();
+      await t.pumpWidget(helpers.testScope(
+          store: store,
+          home: MaterialApp(
+              theme: proxLightTheme(), home: const StudentShell())));
+      await t.pump();
+      for (var i = 0; i < 4; i++) {
+        await t.pump(const Duration(milliseconds: 500));
+      }
+      expect(
+          find.text('Couldn’t reach secure storage — try again.'),
+          findsOneWidget);
+      expect(find.byType(SetupFlowScreen), findsNothing);
+      // Error banner rides below the pages too (same slot as above).
+      expect(
+        t
+            .getTopLeft(
+                find.text('Couldn’t reach secure storage — try again.'))
+            .dy,
+        greaterThan(400),
+      );
+      final reads = store.reads;
+      expect(reads, greaterThan(0));
+      await t.tap(find.widgetWithText(TextButton, 'Retry'));
+      await t.pump();
+      for (var i = 0; i < 4; i++) {
+        await t.pump(const Duration(milliseconds: 500));
+      }
+      expect(store.reads, greaterThan(reads));
+      expect(
+          find.text('Couldn’t reach secure storage — try again.'),
+          findsOneWidget);
+      expect(find.byType(SetupFlowScreen), findsNothing);
+      expect(t.takeException(), isNull);
+      // Drain stagger one-shots (stepped: lets each tick settle).
+      for (var i = 0; i < 4; i++) {
+        await t.pump(const Duration(milliseconds: 500));
+      }
+    });
+
+    testWidgets('locked account shows retry, pushes nothing', (t) async {
+      // Read failure parks locked with a visible banner (no flow, no
+      // silence). Retry visibly re-attempts (reads climb, banner persists
+      // while the store keeps failing).
+      final store = _CountingDismissStore();
+      await t.pumpWidget(helpers.testScope(
+          store: store,
+          home: MaterialApp(
+              theme: proxLightTheme(), home: const StudentShell())));
+      await t.pump();
+      for (var i = 0; i < 4; i++) {
+        await t.pump(const Duration(milliseconds: 500));
+      }
+      expect(find.byType(SetupFlowScreen), findsNothing);
+      expect(find.text('Couldn’t reach secure storage — try again.'),
+          findsOneWidget);
+      expect(t.takeException(), isNull);
+      final reads = store.reads;
+      expect(reads, greaterThan(0));
+      await t.tap(find.widgetWithText(TextButton, 'Retry'));
+      await t.pump();
+      for (var i = 0; i < 4; i++) {
+        await t.pump(const Duration(milliseconds: 500));
+      }
+      expect(store.reads, greaterThan(reads));
+      expect(find.text('Couldn’t reach secure storage — try again.'),
+          findsOneWidget);
+      expect(find.byType(SetupFlowScreen), findsNothing);
+      expect(t.takeException(), isNull);
+    });
+
+    testWidgets('store error never re-locks an unlocked shell', (t) async {
+      // The shell unlocks (doc served), then a later read fails: the
+      // resolve aborts unknown, which changes nothing — the shell stays
+      // on Mark, never re-locks, never pushes, never banners.
+      final store = _FlakyPromptStore();
+      late ProviderContainer container;
+      await t.pumpWidget(helpers.testScope(
+          store: store,
+          home: MaterialApp(
+              theme: proxLightTheme(),
+              home: Builder(builder: (context) {
+                container = ProviderScope.containerOf(context);
+                return const StudentShell();
+              }))));
+      await t.pump();
+      for (var i = 0; i < 4; i++) {
+        await t.pump(const Duration(milliseconds: 500));
+      }
+      // Proven unlock: on Mark, no flow, no banner.
+      expect(find.byType(StudentHomeScreen).hitTestable(), findsOneWidget);
+      expect(find.byType(SetupFlowScreen), findsNothing);
+      // A later read failure arrives (transient): the identity
+      // listener re-resolves, the store throws.
+      container.read(linkedIdentityProvider.notifier).state = null;
+      await t.pump();
+      for (var i = 0; i < 4; i++) {
+        await t.pump(const Duration(milliseconds: 500));
+      }
+      expect(find.byType(StudentHomeScreen).hitTestable(), findsOneWidget);
+      expect(find.byType(SetupFlowScreen), findsNothing);
+      expect(find.text('Couldn’t reach secure storage — try again.'),
+          findsNothing);
+      expect(find.text('Checking enrollment…'), findsNothing);
+      expect(t.takeException(), isNull);
+      // Drain stagger one-shots (stepped: lets each tick settle).
+      for (var i = 0; i < 4; i++) {
+        await t.pump(const Duration(milliseconds: 500));
+      }
+    });
+
     testWidgets('enrolled student lands on Mark', (t) async {
       await t.pumpWidget(helpers.testScope(
         linked: _linked,
@@ -186,7 +407,7 @@ void main() {
       // Mounts on Accounts, unlocks, advances to Mark — no flow involved.
       expect(find.byType(StudentHomeScreen).hitTestable(), findsOneWidget);
       expect(find.byType(SetupFlowScreen), findsNothing);
-      // Enrolled → never: tab storms never prompt redundantly (the
+      // Enrolled → never: tab storms never push redundantly (the
       // reported original bug stays fixed).
       for (final label in ['Courses', 'Account', 'Mark']) {
         await t.tap(find.descendant(
@@ -254,6 +475,7 @@ void main() {
               store: ref.watch(deviceStoreProvider),
               verifier: FakeFaceVerifier(),
               deviceKey: FakeDeviceKey(),
+              presenceGate: FakePresenceGate(),
             ),
           ),
         ],
@@ -310,4 +532,58 @@ void main() {
     });
 
   });
+}
+
+/// Enrollment store that always fails reads while counting them.
+class _CountingDismissStore extends InMemoryDeviceStore {
+  int reads = 0;
+
+  @override
+  Future<StoredEnrollment?> readEnrollment() async {
+    reads++;
+    throw StateError('disk full');
+  }
+}
+
+/// Enrollment store whose first read serves the doc and every later read
+/// fails (transient-failure stand-in): the shell must stay unlocked on
+/// Mark throughout.
+class _FlakyPromptStore extends InMemoryDeviceStore {
+  int reads = 0;
+
+  @override
+  Future<StoredEnrollment?> readEnrollment() async {
+    reads++;
+    if (reads == 1) {
+      return StoredEnrollment(
+        email: 'student@example.com',
+        name: 'Test User',
+        roll: 'R1',
+        pkHex: 'cd' * 32,
+        enrolledAt: DateTime.utc(2026, 1, 1),
+      );
+    }
+    throw StateError('disk full');
+  }
+}
+
+/// Enrollment store gated on a test-controlled future (slow biometric
+/// read stand-in): the shell must show resolve progress while awaiting.
+class _GatedEnrollStore extends InMemoryDeviceStore {
+  Completer<StoredEnrollment?> gate = Completer<StoredEnrollment?>();
+
+  @override
+  Future<StoredEnrollment?> readEnrollment() => gate.future;
+}
+
+/// Enrollment store whose reads always fail transiently (flaky Keystore
+/// stand-in): resolves must surface retry UI, never push, never silence.
+class _FailingEnrollStore extends InMemoryDeviceStore {
+  int reads = 0;
+
+  @override
+  Future<StoredEnrollment?> readEnrollment() async {
+    reads++;
+    throw StateError('disk full');
+  }
 }

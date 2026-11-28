@@ -220,39 +220,6 @@ void main() {
     await engine.stop();
   });
 
-  test('student response waits for the radio (never skip+lie)', () async {
-    // Observed live: the relay held the ADV guard, the response ADV was
-    // busy-skipped, yet `response on air` logged success — a guaranteed
-    // no-ble-sighting. The response now waits for the guard and only
-    // logs on actual TX.
-    final radio = _GateRadio()..gate = Completer<void>();
-    final engine = ProxBleEngine(radio: radio);
-    await engine.startScanning();
-    engine.relayEnabled = true;
-    // Occupy the guard with a relay op (held at the gate past jitter).
-    engine.handleSighting(
-        challengeSighting([3, 3, 3, 3, 3, 3, 3, 3], legacy: true));
-    await Future.delayed(const Duration(milliseconds: 400));
-    // The response must NOT have completed (old code returned instantly
-    // having skipped) — it waits for the guard instead.
-    var done = false;
-    final cj = Uint8List.fromList([3, 3, 3, 3, 3, 3, 3, 3]);
-    final pending = engine
-        .advertiseStudentResponse(
-            's@x.in', cj, 0, Uint8List.fromList(List.filled(8, 9)))
-        .then((_) => done = true);
-    await Future.delayed(const Duration(milliseconds: 300));
-    expect(done, isFalse);
-    // Release: relay finishes, response transmits for real.
-    radio.gate!.complete();
-    await pending.timeout(const Duration(seconds: 5));
-    expect(done, isTrue);
-    final rid = ProxCrypto.responseToken(cj, 's@x.in');
-    expect(radio.advertisingLegacyUuid,
-        UuidCodec.normalize(UuidCodec.packResponse(rid)));
-    await engine.stop();
-  });
-
   test('restartScanIfSilent re-arms only a silent scan (throttled)', () async {
     // Browse watchdog: a dead CHALLENGE channel heals via restart; a live
     // one is left alone, restarts run at most once per window, and a
@@ -358,45 +325,6 @@ void main() {
     await engine.stop();
   });
 
-  test('student response echoes heard format (v2 and v1)', () async {
-    final radio = FakeBleRadio();
-    final engine = ProxBleEngine(radio: radio);
-    // No heard server yet → skipped.
-    await engine.advertiseStudentResponse(
-        's@x.in',
-        Uint8List.fromList([1, 2, 3, 4, 5, 6, 7, 8]),
-        0,
-        Uint8List.fromList(List.filled(8, 9)));
-    expect(radio.advertisingMfg, isNull);
-    // v2 heard → v2 response echoing its server.
-    engine.handleSighting(challengeSighting([1, 2, 3, 4, 5, 6, 7, 8]));
-    await engine.advertiseStudentResponse(
-        's@x.in',
-        Uint8List.fromList([1, 2, 3, 4, 5, 6, 7, 8]),
-        0,
-        Uint8List.fromList(List.filled(8, 9)));
-    final pdu = unpackAir(radio.advertisingMfg!)!;
-    expect(pdu.type, kAirTypeResponse);
-    expect(
-        pdu.token8,
-        ProxCrypto.responseToken(
-            Uint8List.fromList([1, 2, 3, 4, 5, 6, 7, 8]), 's@x.in'));
-    expect(pdu.host, '10.50.19.107');
-    // v1 heard → v1 UUID_S response.
-    engine.handleSighting(
-        challengeSighting([2, 2, 2, 2, 2, 2, 2, 2], legacy: true));
-    await engine.advertiseStudentResponse(
-        's@x.in',
-        Uint8List.fromList([2, 2, 2, 2, 2, 2, 2, 2]),
-        0,
-        Uint8List.fromList(List.filled(8, 9)));
-    expect(
-        radio.advertisingLegacyUuid,
-        UuidCodec.packResponse(ProxCrypto.responseToken(
-            Uint8List.fromList([2, 2, 2, 2, 2, 2, 2, 2]), 's@x.in')));
-    await engine.stop();
-  });
-
   test('nextChallenge: fresh past sighting resolves, stale waits', () async {
     final engine = ProxBleEngine(radio: FakeBleRadio());
     engine.handleSighting(challengeSighting([5, 5, 5, 5, 5, 5, 5, 5]));
@@ -413,7 +341,7 @@ void main() {
         greaterThanOrEqualTo(250));
   });
 
-  test('front-row relay preserves format (v2 and v1)', () async {
+  test('front-row relay re-airs with hop+1 (v1 stays v1)', () async {
     final radio = FakeBleRadio();
     final engine = ProxBleEngine(radio: radio)..relayEnabled = true;
     engine.handleSighting(challengeSighting([3, 3, 3, 3, 3, 3, 3, 3]));
@@ -422,6 +350,9 @@ void main() {
     expect(pdu.type, kAirTypeChallenge);
     expect(pdu.token8, [3, 3, 3, 3, 3, 3, 3, 3]);
     expect(pdu.host, '10.50.19.107');
+    expect(pdu.version, kAirVer);
+    expect(pdu.hop, 1);
+    expect(pdu.relayed, isTrue);
     // Duplicate storm suppressed.
     engine.handleSighting(challengeSighting([3, 3, 3, 3, 3, 3, 3, 3]));
     await Future.delayed(const Duration(milliseconds: 400));
@@ -526,11 +457,12 @@ void main() {
     await engine.stop();
   });
 
-  test('v3 relay preserves version and sets the relayed flag', () async {
+  test('relay sets relayed flag, preserves dense hint, increments hop',
+      () async {
     final radio = FakeBleRadio();
     final engine = ProxBleEngine(radio: radio)..relayEnabled = true;
     final heard = BleSighting(
-      version: kAirVerV3,
+      version: kAirVer,
       type: kAirTypeChallenge,
       token8: Uint8List.fromList([9, 9, 9, 9, 9, 9, 9, 9]),
       ipHost: '10.50.19.107',
@@ -542,14 +474,15 @@ void main() {
     engine.handleSighting(heard);
     await Future.delayed(const Duration(milliseconds: 600));
     final pdu = unpackAir(radio.advertisingMfg!)!;
-    expect(pdu.version, kAirVerV3);
+    expect(pdu.version, kAirVer);
     expect(pdu.relayed, isTrue); // set on re-air
     expect(pdu.denseHint, isTrue); // preserved
+    expect(pdu.hop, 1); // hop 0 heard → hop 1 re-aired
     expect(pdu.token8, [9, 9, 9, 9, 9, 9, 9, 9]); // token bytes untouched
     await engine.stop();
   });
 
-  test('originate stays v2 unless v3 is opted in', () async {
+  test('originate emits hop=0 (dense hint opt-in)', () async {
     WindowParams windowFor() => WindowParams(
           sessionId: randBytes(16),
           windowId: randBytes(6),
@@ -561,19 +494,61 @@ void main() {
     final engine = ProxBleEngine(radio: radio);
     engine.setServerIp('10.50.19.107', 8443);
     await engine.startProfRotation(windowFor());
-    expect(unpackAir(radio.advertisingMfg!)!.version, kAirVer);
+    final pdu = unpackAir(radio.advertisingMfg!)!;
+    expect(pdu.version, kAirVer);
+    expect(pdu.hop, 0);
+    expect(pdu.relayed, isFalse); // originate never marks relayed
     await engine.stop();
     final radio3 = FakeBleRadio();
-    final engine3 = ProxBleEngine(radio: radio3)
-      ..v3Tx = true
-      ..denseHintTx = true;
+    final engine3 = ProxBleEngine(radio: radio3)..denseHintTx = true;
     engine3.setServerIp('10.50.19.107', 8443);
     await engine3.startProfRotation(windowFor());
-    final pdu = unpackAir(radio3.advertisingMfg!)!;
-    expect(pdu.version, kAirVerV3);
-    expect(pdu.relayed, isFalse); // originate never marks relayed
-    expect(pdu.denseHint, isTrue);
+    final pdu3 = unpackAir(radio3.advertisingMfg!)!;
+    expect(pdu3.version, kAirVer);
+    expect(pdu3.relayed, isFalse); // originate never marks relayed
+    expect(pdu3.denseHint, isTrue);
+    expect(pdu3.hop, 0);
     await engine3.stop();
+  });
+
+  test('relay stops at kMaxRelayHop', () async {
+    // hop=1 hearing re-airs as hop=2.
+    final radio = FakeBleRadio();
+    final engine = ProxBleEngine(radio: radio)..relayEnabled = true;
+    engine.handleSighting(BleSighting(
+      type: kAirTypeChallenge,
+      token8: Uint8List.fromList([3, 3, 3, 3, 3, 3, 3, 3]),
+      ipHost: '10.50.19.107',
+      ipPort: 8443,
+      relayed: true,
+      hop: 1,
+      rssiDbm: -60,
+      at: DateTime.now().toUtc(),
+    ));
+    await Future.delayed(const Duration(milliseconds: 600));
+    final pdu = unpackAir(radio.advertisingMfg!)!;
+    expect(pdu.version, kAirVer);
+    expect(pdu.hop, 2);
+    expect(pdu.relayed, isTrue);
+    await engine.stop();
+    // hop=2 (at the ceiling) never re-airs.
+    final radio2 = FakeBleRadio();
+    final engine2 = ProxBleEngine(radio: radio2)..relayEnabled = true;
+    engine2.handleSighting(BleSighting(
+      version: kAirVer,
+      type: kAirTypeChallenge,
+      token8: Uint8List.fromList([4, 4, 4, 4, 4, 4, 4, 4]),
+      ipHost: '10.50.19.107',
+      ipPort: 8443,
+      relayed: true,
+      hop: kMaxRelayHop,
+      rssiDbm: -60,
+      at: DateTime.now().toUtc(),
+    ));
+    await Future.delayed(const Duration(milliseconds: 500));
+    expect(radio2.advertisingMfg, isNull);
+    expect(radio2.advertisingLegacyUuid, isNull);
+    await engine2.stop();
   });
 
   test('responses are never relayed (no response-flood)', () async {
@@ -741,6 +716,19 @@ void main() {
     expect(await engine.retryPendingScan(), isFalse);
     expect(radio.scanning, isFalse);
   });
+
+  test('scan duty passes through and sticks across restarts', () async {
+    final radio = FakeBleRadio();
+    final engine = ProxBleEngine(radio: radio);
+    await engine.startScanning(lowDuty: true);
+    expect(radio.lastLowDuty, isTrue);
+    // Watchdog / manual restarts reuse the browse duty unless overridden.
+    await engine.restartScan(quiet: true);
+    expect(radio.lastLowDuty, isTrue);
+    await engine.restartScan(quiet: true, lowDuty: false);
+    expect(radio.lastLowDuty, isFalse);
+    await engine.stop();
+  });
 }
 
 /// Radio whose legacy advertise blocks until released: pins the ADV
@@ -771,16 +759,18 @@ class _SlowStopRadio extends FakeBleRadio {
 class _BtToggleRadio extends FakeBleRadio {
   bool powered = false;
   @override
-  Future<void> startScanning(void Function(BleSighting s) onSight) {
+  Future<void> startScanning(void Function(BleSighting s) onSight,
+      {bool lowDuty = false}) {
     if (!powered) throw StateError('bluetooth not enabled');
-    return super.startScanning(onSight);
+    return super.startScanning(onSight, lowDuty: lowDuty);
   }
 }
 
 /// Radio whose scan stack is broken regardless of BT state.
 class _FailRadio extends FakeBleRadio {
   @override
-  Future<void> startScanning(void Function(BleSighting s) onSight) =>
+  Future<void> startScanning(void Function(BleSighting s) onSight,
+          {bool lowDuty = false}) =>
       throw StateError('stack wedged');
 }
 
@@ -789,9 +779,10 @@ class _FailRadio extends FakeBleRadio {
 class _FlakyScanRadio extends FakeBleRadio {
   bool fail = true;
   @override
-  Future<void> startScanning(void Function(BleSighting s) onSight) {
+  Future<void> startScanning(void Function(BleSighting s) onSight,
+      {bool lowDuty = false}) {
     if (fail) throw StateError('first-run scan transient');
-    return super.startScanning(onSight);
+    return super.startScanning(onSight, lowDuty: lowDuty);
   }
 }
 

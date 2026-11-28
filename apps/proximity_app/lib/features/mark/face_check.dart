@@ -51,6 +51,7 @@
 library;
 
 import 'package:flutter/material.dart';
+import 'package:proximity_protocol/protocol.dart';
 
 import '../../design/tokens.dart';
 import '../../widgets/capture_overlay.dart';
@@ -66,6 +67,11 @@ import '../../widgets/prox_buttons.dart';
 const faceCheckPrompt = 'Look at the camera — hold still.';
 
 class FaceCheckView extends StatelessWidget {
+  /// Short pre-capture prompt for a flash-assisted retry sheet (dark
+  /// room): the sheet shows this under the preview instead of the default
+  /// copy.
+  static const markDimPrompt = 'Too dark — move to brighter light';
+
   final String faceNotice;
   final bool canScan;
   final VoidCallback onScan;
@@ -124,17 +130,48 @@ class FaceCheckView extends StatelessWidget {
     this.preview,
   });
 
+  /// Marking live line for the still-capture sheet (same shape as the
+  /// enrollment bottom-bar readout, minus the guided target — marking is
+  /// a single hold-still check): `LIVE <score>/0.70 Brightness: <n>`.
+  /// Placeholders when a still has not scored yet. Pure for unit tests.
+  static String markLiveReadout({double? vitality, double? brightness}) {
+    final score = vitality == null ? '—' : vitality.toStringAsFixed(2);
+    final b = brightness != null && brightness.isFinite
+        ? ' Brightness: ${brightness.round()}'
+        : '';
+    return 'LIVE $score/${kLivenessThreshold.toStringAsFixed(2)}$b';
+  }
+
   /// Frame signal from the host's notice line: unreadable-frame notices
-  /// (auto-retry + could-not-read) pulse neutral; re-enroll/records-only
-  /// guidance holds neutral. Mismatch never renders here (it routes to
-  /// needs-review).
+  /// (auto-retry + could-not-read + too-dark) pulse neutral; re-enroll/
+  /// records-only guidance holds neutral. Mismatch never renders here (it
+  /// routes to needs-review).
   static CaptureSignal signalForNotice(String notice) {
     if (notice.isEmpty) return CaptureSignal.neutral;
     if (notice.contains('retrying automatically') ||
-        notice.contains('Could not read that scan')) {
+        notice.contains('Could not read that scan') ||
+        notice.contains('Too dark')) {
       return CaptureSignal.inconclusive;
     }
     return CaptureSignal.neutral;
+  }
+
+  /// Inconclusive notice copy (marking): the dim-aware variant names the
+  /// light — and drives the flash-assisted retry sheet — while the legacy
+  /// copy stays byte-identical for every other stall. Single-sourced here
+  /// (not in the host) so copy stays testable without the host harness.
+  /// The dim retrying copy keeps the 'retrying automatically' marker so
+  /// [signalForNotice] still pulses inconclusive.
+  static String inconclusiveNotice(
+      {required bool dim, required bool retrying}) {
+    if (dim) {
+      return retrying
+          ? 'Too dark — move to brighter light, retrying automatically…'
+          : 'Too dark — move to brighter light and tap Scan to try again.';
+    }
+    return retrying
+        ? 'Scan unclear — hold still, retrying automatically…'
+        : 'Could not read that scan — adjust light and tap Scan to try again.';
   }
 
   @override

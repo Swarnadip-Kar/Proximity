@@ -35,6 +35,18 @@ class ProxBleEngine {
   void Function(String host, int port)? onIpHintHeard;
 
   final List<BleSighting> sightings = [];
+
+  /// Bound on retained sightings: browsing never cleared this list, so a
+  /// 30min browse at 20 ADV/s grew to ~36k entries (OOM/GC jank on old
+  /// phones). Cap keeps `byRssiDesc` sorts cheap; oldest evicted first.
+  /// Tests may shrink.
+  int sightingsCap = 200;
+
+  /// Sub-RSSI floor: packets weaker than this never enter the list,
+  /// callbacks, or relay — they are radio noise below any usable gate
+  /// (direct -75, relay -80). Saves Dart parse→dispatch→log work during
+  /// dense-hall bursts. Tests may adjust.
+  int dropBelowRssiDbm = -90;
   Timer? _rotTimer;
   int currentJ = 0;
   bool dense = false;
@@ -42,7 +54,15 @@ class ProxBleEngine {
   /// awaits engine.stop() while the next screen already re-started the
   /// scan; without this, stop's trailing stopScanning kills the fresh
   /// scan and the student silently hears nothing.
-  int _generation = 0;  /// Front-row relay switch. The student driver enables it while listening;
+  int _generation = 0;
+
+  /// Scan duty requested by the last [startScanning]: restarts (watchdog,
+  /// BT-back-on retry) reuse it so a browse scan never silently escalates
+  /// to high duty. Listen/prove paths pass false (default), browse passes
+  /// true — see the radio's lowDuty mapping.
+  bool _lowDuty = false;
+
+  /// Front-row relay switch. The student driver enables it while listening;
   /// professors never relay (they originate), and it is off otherwise so
   /// re-advertising strictly extends coverage during open windows.
   bool relayEnabled = false;
@@ -69,19 +89,52 @@ class ProxBleEngine {
   int relayDrops = 0;
   final List<DateTime> _relayStamps = [];
 
+  /// Rolling scan-density clock: recent challenge-channel arrivals drive
+  /// `dense` automatically (congestion sense). >20 sightings in 5s flips
+  /// dense on (wider jitter + tighter relay cap); quiet rooms flip it off.
+  final List<DateTime> _densityTimes = [];
+
+  /// Effective per-second relay budget: dense halls relay at most 1/s per
+  /// device (herd de-sync), sparse rooms keep [relayMaxPerSecond].
+  int get _effectiveRelayCap => dense ? 1 : relayMaxPerSecond;
+
+  /// Low-power / passive-listen policy for old phones + iPhones: they
+  /// prove over WiFi but never re-air (cuts ~1 ADV/10s/device from the
+  /// hall and saves scan→ADV churn). App layer calls this once per
+  /// session; professors are unaffected (they originate, never relay).
+  void applyRelayPolicy({required bool lowPower}) {
+    if (lowPower) {
+      relayEnabled = false;
+      relayMaxPerSecond = 1;
+    } else {
+      relayMaxPerSecond = 4;
+    }
+  }
+
+  void _noteDensity() {
+    final now = DateTime.now().toUtc();
+    _densityTimes.add(now);
+    _densityTimes
+        .removeWhere((t) => now.difference(t) > const Duration(seconds: 5));
+    // Hysteresis: enter dense above 20, leave below 10.
+    if (!dense && _densityTimes.length > 20) {
+      dense = true;
+    } else if (dense && _densityTimes.length < 10) {
+      dense = false;
+    }
+  }
+
   bool _relayCapAllow() {
     final now = DateTime.now().toUtc();
     _relayStamps
         .removeWhere((t) => now.difference(t) > const Duration(seconds: 1));
-    if (_relayStamps.length >= relayMaxPerSecond) return false;
+    if (_relayStamps.length >= _effectiveRelayCap) return false;
     _relayStamps.add(now);
     return true;
   }
 
-  /// Opt-in v3 originate (flags byte appended — token bytes untouched).
-  /// Default off: originators stay frozen v2; relays preserve the heard
-  /// version either way. [denseHintTx] sets v3 b1 when [v3Tx] is on.
-  bool v3Tx = false;
+  /// Dense-hint transmit: sets b1 on originated packets when the hall
+  /// is dense (receivers widen their relay jitter).
   bool denseHintTx = false;
 
   /// Guards every radio advertise call: a hung peripheral stack must never
@@ -98,8 +151,8 @@ class ProxBleEngine {
   /// skips are logged (never silent); other errors keep their caller's
   /// semantics (logged + rethrown by [_advertiseProf]).
   /// [rethrowOnTimeout]: true for one-shot calls whose caller reports
-  /// failure (rotation start, student response); false for rotation ticks,
-  /// which must keep ticking if the radio recovers.
+  /// failure (rotation start); false for rotation ticks, which must keep
+  /// ticking if the radio recovers.
   /// Returns false when the op was SKIPPED (radio busy) — callers that
   /// consume dedup keys (relay) must release them so the next hearing
   /// retries instead of starving.
@@ -122,39 +175,11 @@ class ProxBleEngine {
     }
   }
 
-  /// Runs one advertise op EXCLUSIVELY: waits (bounded) for an in-flight
-  /// op to finish instead of skipping like [_advGuard]. For the student
-  /// response, which must precede its POST — a skipped response
-  /// guarantees `no-ble-sighting`, and the old skip-then-log-success lied
-  /// about it (observed live). Throws on timeout: the caller logs FAILED
-  /// honestly and the POST still goes out (the server's sighting grace
-  /// may yet save it; otherwise the next rotation proves).
-  Future<void> _advExclusive(Future<void> Function() fn, String what,
-      {Duration wait = const Duration(seconds: 3)}) async {
-    final until = DateTime.now().add(wait);
-    while (_advBusy) {
-      if (DateTime.now().isAfter(until)) {
-        BleLog.log('BLE', 'ADV busy too long, $what ABORTED');
-        throw StateError('ADV busy ($what)');
-      }
-      await Future.delayed(const Duration(milliseconds: 50));
-    }
-    await _advGuard(fn, what);
-  }
-
   /// Our HTTPS server address, advertised in every packet we originate.
   /// Set by the host from its announce IP:port; relays forward the heard
   /// address unchanged so back rows learn the server IP too.
   String _serverHost = '';
   int _serverPort = 8443;
-
-  /// Server address heard in the latest challenge (drives the student
-  /// response packet + IP-hint discovery).
-  String _heardHost = '';
-  int _heardPort = 0;
-
-  /// Format of the latest heard challenge (response echoes it).
-  bool _heardLegacy = false;
 
   /// Sets our server address (clears on unusable input → originate stops).
   void setServerIp(String host, int port) {
@@ -198,9 +223,11 @@ class ProxBleEngine {
   Timer? _pendingTimer;
   bool _retryBusy = false;
 
-  Future<void> startScanning({bool deferIfNotReady = false}) async {
+  Future<void> startScanning(
+      {bool deferIfNotReady = false, bool lowDuty = false}) async {
     _generation++;
     _halted = false;
+    _lowDuty = lowDuty;
     // A requested scan is watchdog-visible from the call, not from first
     // success: a non-defer failure (real stack error, gate says on) used
     // to leave _scanStartAt null, so restartScanIfSilent treated the dead
@@ -208,7 +235,7 @@ class ProxBleEngine {
     _scanStartAt = DateTime.now().toUtc();
     BleLog.log('BLE', 'scan start (filter $kAirSvc)');
     try {
-      await radio.startScanning(handleSighting);
+      await radio.startScanning(handleSighting, lowDuty: lowDuty);
       BleLog.log('BLE', 'scan started via ${radio.platformName}');
       _scanStartAt = DateTime.now().toUtc();
       _dropPendingScan();
@@ -268,7 +295,7 @@ class ProxBleEngine {
     if (await _radioDown()) return false;
     _dropPendingScan();
     try {
-      await startScanning();
+      await startScanning(lowDuty: _lowDuty);
       BleLog.log('BLE', 'scan restarted (radio back on)');
       return true;
     } catch (_) {
@@ -283,14 +310,17 @@ class ProxBleEngine {
   /// quiet spell while listening: platform stacks die silently while
   /// reporting active (observed live: zero sightings for minutes with an
   /// open window on air), and only a fresh start revives them. Never
-  /// throws; false means the radio itself is broken (logged).
-  Future<bool> restartScan({bool quiet = false}) async {
+  /// throws; false means the radio itself is broken (logged). Duty is
+  /// sticky: restarts reuse the last [startScanning] duty unless [lowDuty]
+  /// overrides, so a browse watchdog re-arm never escalates to high duty.
+  Future<bool> restartScan({bool quiet = false, bool? lowDuty}) async {
     _generation++;
+    final duty = lowDuty ?? _lowDuty;
     try {
       try {
         await radio.stopScanning().timeout(advTimeout);
       } catch (_) {}
-      await radio.startScanning(handleSighting);
+      await radio.startScanning(handleSighting, lowDuty: duty);
       _scanStartAt = DateTime.now().toUtc();
       _dropPendingScan();
       if (!quiet) BleLog.log('BLE', 'scan restarted via ${radio.platformName}');
@@ -336,7 +366,7 @@ class ProxBleEngine {
     return restartScan(quiet: true);
   }
 
-  Future<void> stop({bool keepScanning = false}) async {
+  Future<void> stop() async {
     final gen = _generation;
     _halted = true;
     _dropPendingScan(); // explicit stop wins over a deferral
@@ -347,30 +377,19 @@ class ProxBleEngine {
     _rotTimer?.cancel();
     stopIdleHintRotation();
     _advBusy = false; // a wedged advertise must not jam the next round
-    BleLog.log(
-        'BLE', keepScanning ? 'radio stop (adv off, scan held)' : 'radio stop (adv+scan off)');
+    BleLog.log('BLE', 'radio stop (adv+scan off)');
     try {
       await radio.stopAdvertising().timeout(advTimeout);
     } catch (_) {}
     // A newer startScanning (next screen) wins over this trailing stop:
     // never kill a scan that began after stop() did.
-    if (!keepScanning && gen == _generation) {
+    if (gen == _generation) {
       try {
         await radio.stopScanning().timeout(advTimeout);
       } catch (_) {}
-    } else if (!keepScanning) {
+    } else {
       BleLog.log('BLE', 'stop skipped scan-off (rescanned, gen $gen→$_generation)');
     }
-  }
-
-  /// Stops scanning only (advertising untouched): ends a post-window
-  /// scan linger without silencing idle hints. Never throws.
-  Future<void> stopScanOnly() async {
-    _generation++;
-    _dropPendingScan();
-    try {
-      await radio.stopScanning().timeout(advTimeout);
-    } catch (_) {}
   }
 
   /// Professor: rotate challenge token C_j every 10s for as long as the
@@ -508,19 +527,18 @@ class ProxBleEngine {
       BleLog.log('BLE', 'ADV challenge j=$j SKIPPED (no server IP set)');
       return;
     }
-    // Opt-in v3 originate: identical token/IP/port bytes + appended flags.
-    final mfg = v3Tx
-        ? packAirV3(
-            type: kAirTypeChallenge,
-            token8: cj,
-            host: _serverHost,
-            port: _serverPort,
-            denseHint: denseHintTx)!
-        : packAir(
-            type: kAirTypeChallenge,
-            token8: cj,
-            host: _serverHost,
-            port: _serverPort)!;
+    // Single-format originate with hop=0 in b2..b3.
+    final mfg = packAir(
+        type: kAirTypeChallenge,
+        token8: cj,
+        host: _serverHost,
+        port: _serverPort,
+        denseHint: denseHintTx,
+        hop: 0);
+    if (mfg == null) {
+      BleLog.log('BLE', 'ADV challenge j=$j SKIPPED (packAir failed)');
+      return;
+    }
     _ownAdvertising = _airKey(kAirTypeChallenge, cj);
     try {
       await radio.stopAdvertising();
@@ -529,52 +547,6 @@ class ProxBleEngine {
           'ADV challenge j=$j tok=${_hex4(cj)}… via ${radio.platformName}');
     } catch (e) {
       BleLog.log('BLE', 'ADV challenge j=$j FAILED: $e');
-      rethrow;
-    }
-  }
-
-  /// Student: advertise response token R_IDj once C_j known, in the format
-  /// of the heard challenge (v1 heard → v1 UUID_S response). The v2 packet
-  /// echoes the heard server address (professors ignore it; relays of
-  /// challenges preserve the original).
-  Future<void> advertiseStudentResponse(
-      String studentId, Uint8List challenge, int j, Uint8List peerW) async {
-    final rid = ProxCrypto.responseToken(challenge, studentId);
-    if (_heardLegacy) {
-      final uuid = UuidCodec.packResponse(rid);
-      _ownAdvertising = 'uuid:${UuidCodec.normalize(uuid)}';
-      try {
-        await _advExclusive(() async {
-          await radio.stopAdvertising();
-          await radio.startLegacyUuid(uuid);
-        }, 'response v1 j=$j');
-        BleLog.log('BLE',
-            'ADV response v1 j=$j uuid=${BleLog.shortUuid(uuid)}… via ${radio.platformName}');
-      } catch (e) {
-        BleLog.log('BLE', 'ADV response FAILED: $e');
-        rethrow;
-      }
-      return;
-    }
-    if (_heardHost.isEmpty) {
-      BleLog.log('BLE', 'ADV response SKIPPED (no server heard yet)');
-      return;
-    }
-    final mfg = packAir(
-        type: kAirTypeResponse,
-        token8: rid,
-        host: _heardHost,
-        port: _heardPort)!;
-    _ownAdvertising = _airKey(kAirTypeResponse, rid);
-    try {
-      await _advExclusive(() async {
-        await radio.stopAdvertising();
-        await radio.startAirPacket(kAirSvc, mfg, scanResponse: peerW);
-      }, 'response j=$j');
-      BleLog.log('BLE',
-          'ADV response j=$j tok=${_hex4(rid)}… via ${radio.platformName}');
-    } catch (e) {
-      BleLog.log('BLE', 'ADV response FAILED: $e');
       rethrow;
     }
   }
@@ -607,13 +579,21 @@ class ProxBleEngine {
   }
 
   void handleSighting(BleSighting s) {
+    // Carrier-sense pre-gate: sub-floor noise never enters the list,
+    // callbacks, relay, or logs. Cheapest possible drop during storms.
+    if (s.rssiDbm < dropBelowRssiDbm) return;
+    // Junk types (non-challenge/hint/response) are radio noise: never
+    // stored, never relayed, never logged per packet (old path logged
+    // every junk line — per-packet string work during bursts).
+    if (!s.isChallenge && !s.isIpHint && !s.isResponse) return;
     sightings.add(s);
+    if (sightings.length > sightingsCap) {
+      sightings.removeRange(0, sightings.length - sightingsCap);
+    }
+    _noteDensity();
     _lastSightAt = DateTime.now().toUtc();
     if (s.isChallenge) {
       _lastChallengeAt = _lastSightAt;
-      _heardHost = s.ipHost;
-      _heardPort = s.ipPort;
-      _heardLegacy = s.legacy;
       final loud = _loud(s.key, 0);
       if (loud) {
         BleLog.log('BLE',
@@ -639,8 +619,6 @@ class ProxBleEngine {
       // exactly like a v2 IP hint (unverified, join gates unchanged) and
       // relayed so back rows learn the server IP too.
       _lastChallengeAt = _lastSightAt;
-      _heardHost = s.ipHost;
-      _heardPort = s.ipPort;
       final loud = _loud(s.key, 1);
       if (loud) {
         BleLog.log('BLE',
@@ -661,9 +639,6 @@ class ProxBleEngine {
       try {
         onResponseHeard?.call(s);
       } catch (_) {}
-    } else {
-      BleLog.log('BLE',
-          'RX other type=${s.type} rssi=${s.rssiDbm} (ignored)');
     }
   }
 
@@ -682,6 +657,7 @@ class ProxBleEngine {
 
   void clearSightings() {
     sightings.clear();
+    _densityTimes.clear();
     // Round restart: the next token logs fresh even if its key matches.
     _lastLoudChallenge = '';
     _lastLoudHint = '';

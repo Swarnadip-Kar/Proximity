@@ -4,14 +4,19 @@
 // welcome/capture/result stay one page each. Start-index semantics,
 // listeners, lazy camera mount, back behavior, and scope branches are
 // behavior-identical (capture/result are 4/5; progress counts 6 pages).
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:proximity_protocol/protocol.dart';
 import 'package:proximity_app/core/auth.dart';
 import 'package:proximity_app/core/cloud_sync.dart';
 import 'package:proximity_app/core/device_store.dart';
 import 'package:proximity_app/core/enrollment.dart';
+import 'package:proximity_app/core/security/user_presence.dart';
 import 'package:proximity_app/core/security/integrity.dart';
+import 'package:proximity_app/core/sync/device_hardware_id.dart';
 import 'package:proximity_app/design/app_theme.dart';
 import 'package:proximity_app/features/face_identity/device_key.dart';
 import 'package:proximity_app/features/face_identity/face_verifier.dart';
@@ -58,6 +63,18 @@ List<Override> _base({SignedAccount? acct = _acct}) {
     authServiceProvider.overrideWithValue(FakeAuthService(acct)),
     cloudSyncProvider.overrideWithValue(FakeCloudSync()),
     deviceStoreProvider.overrideWithValue(InMemoryDeviceStore()),
+    // DeviceConfirmStep watches the draft (restored-key app exit), so
+    // every harness pumping it must wire the controller.
+    enrollmentControllerProvider.overrideWith(
+      (ref) => EnrollmentController(
+        auth: ref.watch(authServiceProvider),
+        store: ref.watch(deviceStoreProvider),
+        verifier: FakeFaceVerifier(),
+        deviceKey: FakeDeviceKey(),
+        presenceGate: FakePresenceGate(),
+        livenessGate: FakeLivenessGate(),
+      ),
+    ),
   ];
 }
 
@@ -85,6 +102,13 @@ void main() {
   // probe-sensitive suites keep the real probe.
   setUp(() => IntegrityGate.probe = const _CleanProbe());
   tearDown(() => IntegrityGate.probe = const PlatformIntegrityProbe());
+  // Stub hardware-id source: the real read awaits native channels whose
+  // Timer-based deadlines never advance under the testWidgets FakeAsync
+  // clock — the device-identity gate future never completes and teardown
+  // fails on the pending Timer (same stall as the integrity probe above).
+  setUp(() => HardwareDeviceIds.source = () async => '');
+  tearDown(
+      () => HardwareDeviceIds.source = getStableHardwareDeviceId);
   group('page map (7 → 6 after About-page removal)', () {
     test('order + count', () {
       expect(SetupStep.welcome, 0);
@@ -197,6 +221,7 @@ void main() {
                 store: store,
                 verifier: FakeFaceVerifier(),
                 deviceKey: FakeDeviceKey(),
+                presenceGate: FakePresenceGate(),
                 cloud: cloud,
                 // enrollFace measures liveness: scripted pass (liveness
                 // itself is pinned in enroll_liveness_gate_test.dart).
@@ -309,6 +334,7 @@ void main() {
                 store: store,
                 verifier: FakeFaceVerifier(),
                 deviceKey: FakeDeviceKey(),
+                presenceGate: FakePresenceGate(),
                 cloud: cloud,
                 // enrollFace measures liveness: scripted pass (liveness
                 // itself is pinned in enroll_liveness_gate_test.dart).
@@ -348,6 +374,7 @@ void main() {
               store: ref.watch(deviceStoreProvider),
               verifier: FakeFaceVerifier(),
               deviceKey: FakeDeviceKey(),
+              presenceGate: FakePresenceGate(),
             ),
           ),
         ],
@@ -388,6 +415,7 @@ void main() {
               store: ref.watch(deviceStoreProvider),
               verifier: FakeFaceVerifier(),
               deviceKey: FakeDeviceKey(),
+              presenceGate: FakePresenceGate(),
             ),
           ),
         ],
@@ -412,6 +440,133 @@ void main() {
       await _settleStepped(t);
     });
 
+    testWidgets('device step with restored keys offers Continue to app',
+        (t) async {
+      // Returner funneled into setup (dismissal park / tier-wiped
+      // auto-miss): the store holds this Gmail's enrollment (blank roll
+      // so the flow starts at account&key), the role cache holds
+      // student. Backing to the device step must offer the app exit —
+      // never funnel a valid enrollment into re-keygen + face scan.
+      final store = InMemoryDeviceStore();
+      await store.writeInstallId('ab12cd34ef56ab78');
+      await store.writeRole(_studentRole());
+      await store.writeEnrollment(StoredEnrollment(
+        email: _acct.email,
+        name: 'Test User',
+        roll: '',
+        pkHex: 'cd' * 32,
+        sealedKeyHex: hexEncode(await FakeDeviceKey()
+            .seal(Uint8List.fromList(hexDecode('ab' * 32)))),
+        faceId: 'face-1',
+        enrolledAt: DateTime.utc(2026, 9, 1),
+        verifierVer: 'old-pipeline',
+        org: 'example.com',
+        pkDHex: 'ef' * 32,
+        attestationLevel: 'FULL',
+        attestedAt: DateTime.utc(2026, 9, 1),
+        attestedUntil: DateTime.utc(2026, 11, 30),
+      ));
+      var completed = false;
+      await t.pumpWidget(ProviderScope(
+        overrides: [
+          authServiceProvider.overrideWithValue(FakeAuthService(_acct)),
+          cloudSyncProvider.overrideWithValue(FakeCloudSync()),
+          deviceStoreProvider.overrideWithValue(store),
+          faceVerifierProvider.overrideWithValue(FakeFaceVerifier()),
+          deviceKeyProvider.overrideWithValue(FakeDeviceKey()),
+          enrollmentControllerProvider.overrideWith(
+            (ref) => EnrollmentController(
+              auth: ref.watch(authServiceProvider),
+              store: ref.watch(deviceStoreProvider),
+              verifier: FakeFaceVerifier(),
+              deviceKey: FakeDeviceKey(),
+              presenceGate: FakePresenceGate(),
+            ),
+          ),
+        ],
+        child: MaterialApp(
+          theme: proxLightTheme(),
+          home: SetupFlowScreen(
+            onFirstBack: () async {},
+            onComplete: () async {
+              completed = true;
+            },
+          ),
+        ),
+      ));
+      await _settleStepped(t);
+      // Restored key, blank roll → starts at account&key (not device).
+      expect(find.text('Account & key'), findsOneWidget);
+      // System back to the device step: the restored returner exits to
+      // the app instead of re-keygenning.
+      await t.binding.handlePopRoute();
+      await _settleStepped(t);
+      expect(find.text('Confirm device'), findsOneWidget);
+      expect(find.widgetWithText(ProxPrimaryButton, 'Continue to app'),
+          findsOneWidget);
+      await t.tap(
+          find.widgetWithText(ProxPrimaryButton, 'Continue to app'));
+      await _settleStepped(t);
+      expect(completed, isTrue);
+    });
+
+    testWidgets('locked restore offers unlock retry, never generate-over',
+        (t) async {
+      // Transient-failure shape: the store holds this Gmail's
+      // enrollment but the first read fails. The key step must offer
+      // the retry — generating here would overwrite a valid enrollment
+      // with a fresh key.
+      final store = _LockedOnceStore();
+      await store.writeInstallId('ab12cd34ef56ab78');
+      await store.writeEnrollment(StoredEnrollment(
+        email: _acct.email,
+        name: 'Test User',
+        roll: 'R1001',
+        pkHex: 'cd' * 32,
+        sealedKeyHex: hexEncode(await FakeDeviceKey()
+            .seal(Uint8List.fromList(hexDecode('ab' * 32)))),
+        faceId: 'face-1',
+        enrolledAt: DateTime.utc(2026, 9, 1),
+        verifierVer: 'old-pipeline',
+        org: 'example.com',
+        pkDHex: 'ef' * 32,
+        attestationLevel: 'FULL',
+        attestedAt: DateTime.utc(2026, 9, 1),
+        attestedUntil: DateTime.utc(2026, 11, 30),
+      ));
+      final auth = FakeAuthService(_acct);
+      final ctl = EnrollmentController(
+        auth: auth,
+        store: store,
+        verifier: FakeFaceVerifier(),
+        deviceKey: FakeDeviceKey(),
+        presenceGate: FakePresenceGate(),
+      );
+      // First restore hits the read failure → locked, keyless.
+      await ctl.refreshFromAuth();
+      expect(ctl.restoreLockedForAccount, isTrue);
+      expect(ctl.state.pkHex, isEmpty);
+      await t.pumpWidget(_app(
+        const AccountKeyStep(),
+        [
+          authServiceProvider.overrideWithValue(auth),
+          cloudSyncProvider.overrideWithValue(FakeCloudSync()),
+          deviceStoreProvider.overrideWithValue(store),
+          enrollmentControllerProvider.overrideWith((ref) => ctl),
+        ],
+      ));
+      await t.pumpAndSettle();
+      expect(find.text('Retry unlock'), findsOneWidget);
+      expect(find.text('Generate device key'), findsNothing);
+      // Explicit retry restores the held key — still no keygen offered.
+      await t.tap(find.text('Retry unlock'));
+      await t.pumpAndSettle();
+      expect(ctl.state.pkHex.isNotEmpty, isTrue);
+      expect(find.text('Generate device key'), findsNothing);
+      expect(find.textContaining('Key:'), findsOneWidget);
+      expect(t.takeException(), isNull);
+    });
+
     testWidgets('double Continue advances exactly one page (single-flight)',
         (t) async {
       final store = InMemoryDeviceStore();
@@ -429,6 +584,7 @@ void main() {
               store: ref.watch(deviceStoreProvider),
               verifier: FakeFaceVerifier(),
               deviceKey: FakeDeviceKey(),
+              presenceGate: FakePresenceGate(),
             ),
           ),
         ],
@@ -465,6 +621,7 @@ void main() {
               store: ref.watch(deviceStoreProvider),
               verifier: FakeFaceVerifier(),
               deviceKey: FakeDeviceKey(),
+              presenceGate: FakePresenceGate(),
             ),
           ),
         ],
@@ -511,6 +668,7 @@ void main() {
               store: ref.watch(deviceStoreProvider),
               verifier: FakeFaceVerifier(),
               deviceKey: FakeDeviceKey(),
+              presenceGate: FakePresenceGate(),
             ),
           ),
         ],
@@ -552,6 +710,7 @@ void main() {
               store: ref.watch(deviceStoreProvider),
               verifier: FakeFaceVerifier(),
               deviceKey: FakeDeviceKey(),
+              presenceGate: FakePresenceGate(),
             ),
           ),
         ],
@@ -592,6 +751,7 @@ void main() {
               store: ref.watch(deviceStoreProvider),
               verifier: FakeFaceVerifier(),
               deviceKey: FakeDeviceKey(),
+              presenceGate: FakePresenceGate(),
             ),
           ),
         ],
@@ -655,6 +815,7 @@ void main() {
               store: ref.watch(deviceStoreProvider),
               verifier: FakeFaceVerifier(),
               deviceKey: FakeDeviceKey(),
+              presenceGate: FakePresenceGate(),
             ),
           ),
         ],
@@ -694,6 +855,7 @@ void main() {
               store: ref.watch(deviceStoreProvider),
               verifier: FakeFaceVerifier(),
               deviceKey: FakeDeviceKey(),
+              presenceGate: FakePresenceGate(),
             ),
           ),
         ],
@@ -720,4 +882,21 @@ void main() {
       await _settleStepped(t);
     });
   });
+}
+
+/// Enrollment store whose first read fails transiently; the explicit
+/// retry then serves the seeded doc: the key step must offer
+/// unlock-retry over a locked enrollment, never generate-over.
+class _LockedOnceStore extends InMemoryDeviceStore {
+  var failuresLeft = 1;
+
+  @override
+  Future<StoredEnrollment?> readEnrollment() async {
+    if (failuresLeft > 0) {
+      failuresLeft--;
+      throw StateError(
+          'Secure storage is temporarily unreadable — try again.');
+    }
+    return super.readEnrollment();
+  }
 }

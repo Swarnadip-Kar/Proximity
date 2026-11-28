@@ -21,6 +21,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:proximity_ble/ble.dart';
 
 import '../../core/app_config/force_update.dart';
@@ -29,6 +30,7 @@ import '../../core/cloud_sync.dart';
 import '../../core/device_store.dart';
 import '../../core/enrollment.dart';
 import '../../core/security/integrity.dart';
+import '../../core/sync/device_hardware_id.dart';
 import '../../core/sync_hook.dart';
 import '../../mode.dart';
 
@@ -129,11 +131,21 @@ Future<void> entrySignOut(WidgetRef ref, [EntryMounted? isMounted]) async {
   }
 }
 
-/// Repopulate [linkedIdentityProvider] from the on-device enrollment when
-/// it belongs to [acct] (same Gmail, case-insensitive).
+/// Outcome of an enrollment read (see [attemptUnlockIdentity]):
+/// `linked` restores Mark, `empty` means no enrollment for this account
+/// (setup flow owns the next step), `error` means the store read itself
+/// failed (transient I/O — NOT a proven absence): the caller must abort
+/// the resolve (no push, no park change) and retry later. Unknown is
+/// never unenrolled.
+enum UnlockOutcome { linked, empty, error }
+
+/// Binds [linkedIdentityProvider] from the on-device enrollment when it
+/// belongs to [acct] (same Gmail, case-insensitive). Reads are
+/// prompt-free (see [SecureStoreOptions]); explicit user presence is
+/// confirmed only at enrollment Save ([UserPresenceGate]), never here.
 ///
-/// Mirrors the startup preseed rule in `main.dart` (`initialLinked`, ~line
-/// 168) field-by-field — `LinkedIdentity(name: stored.name,
+/// Mirrors the startup preseed rule in `main.dart` (`initialLinked`)
+/// field-by-field — `LinkedIdentity(name: stored.name,
 /// gmail: stored.email, roll: stored.roll, org: stored.org)` — so a
 /// re-sign-in restores exactly what a restart would have preseeded from
 /// the same enrollment doc. Fail-soft throughout: a store read throw, an
@@ -142,18 +154,25 @@ Future<void> entrySignOut(WidgetRef ref, [EntryMounted? isMounted]) async {
 /// heartbeat/touch call here — no network-semantics change. Never throws
 /// (a post-await provider touch on a dead screen is swallowed, same as
 /// [entrySignOut]'s clearing touch).
-Future<void> relinkLinkedIdentity(WidgetRef ref, SignedAccount acct) async {
+Future<UnlockOutcome> attemptUnlockIdentity(
+  WidgetRef ref,
+  SignedAccount acct,
+) async {
   try {
     StoredEnrollment? stored;
     try {
       stored = await ref.read(deviceStoreProvider).readEnrollment();
     } catch (_) {
-      stored = null;
+      // Transient/unknown read failure: NOT a proven absence — the
+      // caller aborts instead of pushing setup over possibly-existing
+      // data (fail-safe direction: retry, never enroll).
+      BleLog.log('STATE', 'entry relink read failed (retry later)');
+      return UnlockOutcome.error;
     }
-    if (stored == null) return;
+    if (stored == null) return UnlockOutcome.empty;
     final want = acct.email.toLowerCase();
-    if (want.isEmpty) return;
-    if (stored.email.toLowerCase() != want) return;
+    if (want.isEmpty) return UnlockOutcome.empty;
+    if (stored.email.toLowerCase() != want) return UnlockOutcome.empty;
     final linked = LinkedIdentity(
         name: stored.name,
         gmail: stored.email,
@@ -163,7 +182,17 @@ Future<void> relinkLinkedIdentity(WidgetRef ref, SignedAccount acct) async {
       ref.read(linkedIdentityProvider.notifier).state = linked;
     } catch (_) {}
     BleLog.log('STATE', 'entry relink $want');
-  } catch (_) {}
+    return UnlockOutcome.linked;
+  } catch (_) {
+    return UnlockOutcome.error;
+  }
+}
+
+/// Backward-compatible wrapper: repopulates [linkedIdentityProvider]
+/// from the on-device enrollment, ignoring the outcome. Prefer
+/// [attemptUnlockIdentity] where the caller branches on dismiss vs empty.
+Future<void> relinkLinkedIdentity(WidgetRef ref, SignedAccount acct) async {
+  await attemptUnlockIdentity(ref, acct);
 }
 
 /// Offline-professor path: no sign-in, no cloud — classes stay on this
@@ -376,12 +405,26 @@ Future<void> entryRequireFreshBuild({
     res = await pending.timeout(timeout);
   } catch (_) {
     // checkNow never throws by contract — timeouts, channel failures and
-    // belt-and-braces all land here: fall through to the cached floor
-    // below (a known-stale floor still blocks; unknown passes).
-    res = const ForceUpdateResult(
+    // belt-and-braces all land here. Resolve the REAL running version
+    // before consulting the cached floor: the old fallback used '' here,
+    // and '' always counts as stale against a known floor
+    // (fail-closed on unknown build) — so a current build on a slow /
+    // blackhole network false-blocked as "too old", then passed on fast
+    // WiFi when the live read verified fresh. A pinned old APK still
+    // blocks (its real version is stale); an unreadable version keeps the
+    // old fail-closed behavior.
+    var current = '';
+    try {
+      current = (await PackageInfo.fromPlatform()
+              .timeout(const Duration(seconds: 3)))
+          .version;
+    } catch (_) {}
+    BleLog.log('SEC',
+        'fresh-build check unchecked (timeout/offline); consulting cached floor (current=${current.isEmpty ? 'unknown' : current})');
+    res = ForceUpdateResult(
       checked: false,
       updateRequired: false,
-      currentVersion: '',
+      currentVersion: current,
     );
   }
   if (res.checked && res.updateRequired) {
@@ -535,15 +578,36 @@ Future<StudentGate> entryStudentGate(WidgetRef ref, String email) async {
   try {
     localPk = (await store.readEnrollment())?.pkHex ?? '';
   } catch (_) {}
-  final probed = evaluateStudentClaim(
+  // Same-phone reclaim evidence (mirrors the enroll pre-claim): without
+  // the stable phone id here, a same-phone reinstall refuses at
+  // registration with the misleading cooldown copy before any
+  // reclaim-capable transaction runs. Fail-soft '' = old behavior.
+  // Injectable source (HardwareDeviceIds.source): the real read awaits
+  // native channels that never answer in widget tests.
+  var gateDeviceId = '';
+  try {
+    gateDeviceId = await HardwareDeviceIds.source();
+  } catch (_) {}
+  final probed = evaluateStudentClaimWithEvidence(
       localInstallId: installId,
       binding: binding,
       installEmail: installEmail,
-      email: lower);
-  final verdict = installDenied && probed.ok
-      ? const StudentClaimResult(StudentClaim.installConflict)
-      : probed;
+      email: lower,
+      localDeviceId: gateDeviceId,
+      installDenied: installDenied);
+  if (probed.isReclaim) {
+    BleLog.log(
+        'STATE', 'entry gate same-phone reclaim (move cooldown skipped)');
+  }
+  final verdict = probed;
   BleLog.log('STATE', 'entry claim gate $lower → ${verdict.claim.name}');
+  if (verdict.claim == StudentClaim.cooldownBlocked) {
+    logCooldownFacts(
+        verdict: verdict,
+        localInstallId: installId,
+        binding: binding,
+        localDeviceId: gateDeviceId);
+  }
   // Owner-lazy six-month purge (no backend): a binding this stale is
   // already purge-eligible, so best-effort delete own user data now (rules
   // re-gate every delete on server time). Zero extra reads on the live
@@ -682,19 +746,36 @@ Future<void> entryContinueWithRole(WidgetRef ref, EntryMounted isMounted,
     await relinkLinkedIdentity(ref, acct);
   }
   if (which == 'prof') {
-    // H3 pre-host gates: stale builds refuse with update copy (offline →
-    // unchecked → passes, so offline professors stay local-only); the host
-    // verdict is advisory and never throws.
-    await entryRequireFreshBuild(checkNow: checkNow);
-    await entryHostIntegrity();
-    final profUid = (role['uid'] ?? '').trim();
-    unawaited(entryMergeProfCloud(
-        ref,
-        profUid.isNotEmpty ? profUid : acct.email.toLowerCase(),
-        acct.email,
-        role['displayName'] ?? acct.displayName,
-        org: acct.org.isNotEmpty ? acct.org : (role['org'] ?? '')));
-    await entryStampLastMode(ref, isMounted, acct, role, 'prof');
+    // Overall-budgeted like the student path below (see
+    // [operationTimeout]): each step has its own shorter timeout, but on a
+    // stalled network they can burn their budgets in turn with a disabled
+    // button and no feedback. Fail fast with one honest message instead.
+    // Safe: every write inside is idempotent (merge/stamp), and the cloud
+    // merge above stays fire-and-forget, so aborting mid-flight retries
+    // cleanly.
+    final email = acct.email.toLowerCase();
+    try {
+      await (() async {
+        // H3 pre-host gates: stale builds refuse with update copy (offline →
+        // unchecked → passes, so offline professors stay local-only); the host
+        // verdict is advisory and never throws.
+        await entryRequireFreshBuild(checkNow: checkNow);
+        await entryHostIntegrity();
+        final profUid = (role['uid'] ?? '').trim();
+        unawaited(entryMergeProfCloud(
+            ref,
+            profUid.isNotEmpty ? profUid : acct.email.toLowerCase(),
+            acct.email,
+            role['displayName'] ?? acct.displayName,
+            org: acct.org.isNotEmpty ? acct.org : (role['org'] ?? '')));
+        await entryStampLastMode(ref, isMounted, acct, role, 'prof');
+      })()
+          .timeout(operationTimeout);
+    } on TimeoutException {
+      BleLog.log('STATE', 'entry continue timed out for $email');
+      throw StateError(
+          'Taking too long — check your connection and try again.');
+    }
     await entryGoto(ref, isMounted, AppMode.prof);
     return;
   }

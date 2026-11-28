@@ -332,8 +332,14 @@ void main() {
       MarkedRosterSection(tally: tally),
     ));
     await t.pumpAndSettle();
+    // Entry defaults to the Present list: present shows, partial hides.
     expect(find.textContaining('a@univ.edu'), findsOneWidget);
+    expect(find.textContaining('b@univ.edu'), findsNothing);
+    // Partial badge narrows to the partial list.
+    await t.tap(find.text('Partial 1'));
+    await t.pumpAndSettle();
     expect(find.textContaining('b@univ.edu'), findsOneWidget);
+    expect(find.textContaining('a@univ.edu'), findsNothing);
   });
 
   testWidgets('professor manual inbox shows student email', (t) async {
@@ -528,6 +534,46 @@ void main() {
       )));
       await t.pumpAndSettle();
       expect(find.text('2nd Class'), findsOneWidget);
+      expect(t.takeException(), isNull);
+    });
+
+    testWidgets('marked tile swaps Open for Marked (same slot)', (t) async {
+      await t.pumpWidget(_themed(BrowseTile(
+        live: _live(label: 'CS201', open: true),
+        profEmail: 'prof@univ.edu',
+        alreadyMarked: true,
+        onTap: () {},
+      )));
+      await t.pumpAndSettle();
+      expect(find.text('Marked'), findsOneWidget);
+      expect(find.text('Open'), findsNothing);
+      // Unmarked open tiles keep the Open pill and no Marked.
+      await t.pumpWidget(_themed(BrowseTile(
+        live: _live(label: 'CS201', open: true),
+        profEmail: 'prof@univ.edu',
+        onTap: () {},
+      )));
+      await t.pumpAndSettle();
+      expect(find.text('Open'), findsOneWidget);
+      expect(find.text('Marked'), findsNothing);
+      expect(t.takeException(), isNull);
+    });
+
+    testWidgets('Marked sits beside the verify pill on one line',
+        (t) async {
+      await t.pumpWidget(_themed(BrowseTile(
+        live: _live(label: 'CS201', open: true),
+        profEmail: 'prof@univ.edu',
+        verifyLabel: 'verified',
+        alreadyMarked: true,
+        onTap: () {},
+      )));
+      await t.pumpAndSettle();
+      expect(find.text('Marked'), findsOneWidget);
+      expect(find.text('Verified'), findsOneWidget);
+      final markedDy = t.getCenter(find.text('Marked')).dy;
+      final verifiedDy = t.getCenter(find.text('Verified')).dy;
+      expect((markedDy - verifiedDy).abs(), lessThan(1.0));
       expect(t.takeException(), isNull);
     });
 

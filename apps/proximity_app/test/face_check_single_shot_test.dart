@@ -18,6 +18,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:proximity_app/core/auth.dart';
 import 'package:proximity_app/core/device_store.dart';
 import 'package:proximity_app/core/enrollment.dart';
+import 'package:proximity_app/core/security/user_presence.dart';
 import 'package:proximity_app/core/security/integrity.dart';
 import 'package:proximity_app/design/app_theme.dart';
 import 'package:proximity_app/features/face_identity/device_key.dart';
@@ -69,6 +70,7 @@ Future<EnrollmentController> _keyReady() async {
     store: InMemoryDeviceStore(),
     verifier: FakeFaceVerifier(),
     deviceKey: FakeDeviceKey(),
+    presenceGate: FakePresenceGate(),
   );
   await ctl.signIn();
   await ctl.generateKey();
@@ -170,6 +172,40 @@ void main() {
           FaceCheckView.signalForNotice(
               'Could not read that scan — adjust light and try again.'),
           CaptureSignal.inconclusive);
+      expect(
+          FaceCheckView.signalForNotice(
+              'Too dark — move to brighter light, retrying automatically…'),
+          CaptureSignal.inconclusive);
+      expect(
+          FaceCheckView.signalForNotice(
+              'Too dark — move to brighter light and tap Scan to try again.'),
+          CaptureSignal.inconclusive);
+    });
+
+    test('inconclusive copy is dim-aware, legacy otherwise', () {
+      expect(
+          FaceCheckView.inconclusiveNotice(dim: false, retrying: true),
+          'Scan unclear — hold still, retrying automatically…');
+      expect(
+          FaceCheckView.inconclusiveNotice(dim: false, retrying: false),
+          'Could not read that scan — adjust light and tap Scan to try again.');
+      expect(
+          FaceCheckView.inconclusiveNotice(dim: true, retrying: true),
+          'Too dark — move to brighter light, retrying automatically…');
+      expect(
+          FaceCheckView.inconclusiveNotice(dim: true, retrying: false),
+          'Too dark — move to brighter light and tap Scan to try again.');
+      expect(FaceCheckView.markDimPrompt,
+          'Too dark — move to brighter light');
+    });
+
+    test('marking live line mirrors the enrollment readout shape', () {
+      expect(FaceCheckView.markLiveReadout(vitality: 0.93, brightness: 139),
+          'LIVE 0.93/0.70 Brightness: 139');
+      expect(FaceCheckView.markLiveReadout(vitality: null, brightness: 12),
+          'LIVE —/0.70 Brightness: 12');
+      expect(FaceCheckView.markLiveReadout(vitality: 0.5, brightness: null),
+          'LIVE 0.50/0.70');
     });
   });
 
@@ -241,16 +277,14 @@ void main() {
       expect(stack.fit, StackFit.loose);
       expect(stack.alignment, Alignment.center);
       expect(find.byType(CaptureOverlay), findsOneWidget);
-      // Zero treatment outside the overlay's own chrome.
-      expect(
-          find.descendant(
-              of: _previewStackFinder(),
-              matching: find.byWidgetPredicate((w) =>
-                  w is Container ||
-                  w is ColoredBox ||
-                  w is DecoratedBox ||
-                  w is FittedBox)),
-          findsNothing);
+      // Zero treatment on the FRAME path: every direct Stack child that
+      // is not the overlay chrome must be the bare frame itself (prompt
+      // pill and friends live inside CaptureOverlay, never around video).
+      for (final child in stack.children) {
+        if (child is CaptureOverlay) continue;
+        expect(child, isA<SizedBox>(),
+            reason: 'wrapper in frame path: ${child.runtimeType}');
+      }
       expect(t.takeException(), isNull);
       await t.pumpWidget(const SizedBox());
     });
@@ -396,7 +430,7 @@ void main() {
       await _openSession(t);
       expect(find.byType(CaptureOverlay), findsOneWidget);
       expect(find.byType(LinearProgressIndicator), findsOneWidget);
-      expect(find.text(enrollCapturePrompt), findsOneWidget);
+      expect(find.text(enrollTargetPrompt('down')), findsOneWidget);
       expect(find.text(faceCheckPrompt), findsNothing);
       expect(find.text(captureGuidePrompt), findsNothing);
       final overlay =
@@ -410,6 +444,32 @@ void main() {
       }
       expect(find.text('open-capture'), findsOneWidget);
       expect(t.takeException(), isNull);
+    });
+  });
+
+  group('per-still early exit (pipelined acceptStill contract)', () {
+    test('sheet scores serially and pops on pass (source pin)', () {
+      final src =
+          File('lib/screens/face_capture.dart').readAsStringSync();
+      // Seam: optional per-still hook on the capturer + screen.
+      expect(
+          src.contains('Future<bool> Function(String path)? acceptStill'),
+          isTrue);
+      // Serial scoring gate: the previous still settles before the next
+      // starts (at most one plugin call in flight, ever), while its
+      // capture overlaps. A settled pass pops with the paths so far.
+      expect(src.contains('Future<bool>? scoring'), isTrue);
+      expect(src.contains('scoring = acceptStill(path)'), isTrue);
+      // Drain before the whole-burst accept; errors read as keep-going.
+      expect(src.contains('Drain the last still'), isTrue);
+    });
+
+    test('marking exits on pass only, stores the verdict (source pin)', () {
+      final home =
+          File('lib/screens/student_home.dart').readAsStringSync();
+      expect(home.contains('acceptStill: (path) async'), isTrue);
+      expect(home.contains('checkFaceAny([path])'), isTrue);
+      expect(home.contains('_modalResult = res'), isTrue);
     });
   });
 }

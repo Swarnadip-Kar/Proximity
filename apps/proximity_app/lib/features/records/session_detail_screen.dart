@@ -54,6 +54,10 @@ class SessionDetailScreen extends ConsumerStatefulWidget {
 class _SessionDetailScreenState extends ConsumerState<SessionDetailScreen> {
   late ClassRecord _record;
 
+  /// Active Present/Partial/Absent filter tab. Entry defaults to the
+  /// Present list (see [_MarkedRosterSectionState._filter]).
+  _SessionFilter _filter = _SessionFilter.present;
+
   @override
   void initState() {
     super.initState();
@@ -61,11 +65,15 @@ class _SessionDetailScreenState extends ConsumerState<SessionDetailScreen> {
   }
 
   List<String> get _persons {
-    final out = <String>{
-      for (final w in _record.windows) ...w.keys,
-      ..._record.names.keys,
-    }.toList()
-      ..sort();
+    // Course members only: waiting-only joins (no `true` in any window of
+    // this record) are not students until they mark ≥1 round anywhere.
+    // They never appear as Absent in this session either.
+    final marked = <String>{
+      for (final w in _record.windows)
+        for (final e in w.entries)
+          if (e.value) e.key,
+    };
+    final out = marked.toList()..sort();
     return out;
   }
 
@@ -78,12 +86,39 @@ class _SessionDetailScreenState extends ConsumerState<SessionDetailScreen> {
     return true;
   }
 
+  /// Marked in at least one round (present or partial).
+  bool _markedAnywhere(String email) {
+    for (final w in _record.windows) {
+      if (w[email] == true) return true;
+    }
+    return false;
+  }
+
+  /// Partial = marked in some but not all rounds.
+  bool _isPartial(String email) =>
+      _markedAnywhere(email) && !_isPresent(email);
+
+  /// Course-mates absent from this session: union over the course (plus
+  /// this record, so newcomers here are covered) minus anyone marked in
+  /// any round here. A newcomer from a later class reads as absent in
+  /// earlier ones (matching exports + the editor). Membership needs ≥1
+  /// mark anywhere — waiting-only joins never join the union and never
+  /// read as Absent. Without the course union there is no known absent.
+  List<RosterEntry> _absentEntries() {
+    final sessions = widget.courseSessions;
+    if (sessions.isEmpty) return const [];
+    final here = <String>{
+      for (final w in _record.windows)
+        for (final e in w.entries)
+          if (e.value) e.key,
+    };
+    final union = courseRoster([...sessions, _record]);
+    return [for (final m in union) if (!here.contains(m.email)) m];
+  }
+
   /// Per-round ticks for one student: 'R1 ✓ · R2 ✗'.
   String _ticksFor(String email) =>
       ticksForWindows(_record.windows, email);
-
-  int _partialCount() =>
-      partialCountOf(_record.windows, _record.allEmails);
 
   /// Re-reads this session after the editor saves (upsert keeps the id).
   Future<void> _reload() async {
@@ -135,10 +170,26 @@ class _SessionDetailScreenState extends ConsumerState<SessionDetailScreen> {
   Widget build(BuildContext context) {
     final c = ProximityColors.of(context);
     final persons = _persons;
-    final present = persons.where(_isPresent).length;
-    final partials = _partialCount();
-    final absent = (persons.length - present - partials).clamp(0, 1 << 30);
+    final presentEmails = persons.where(_isPresent).toList();
+    final partialEmails = persons.where(_isPartial).toList();
+    final absentEntries = _absentEntries();
+    final present = presentEmails.length;
+    final partials = partialEmails.length;
+    final absent = absentEntries.length;
     final windows = _record.windows.length;
+    final visiblePersons = switch (_filter) {
+      _SessionFilter.all => persons,
+      _SessionFilter.present => presentEmails,
+      _SessionFilter.partial => partialEmails,
+      // Absent renders from [absentEntries] below, not [persons].
+      _SessionFilter.absent => const <String>[],
+    };
+    final listWord = switch (_filter) {
+      _SessionFilter.present => 'Present list',
+      _SessionFilter.partial => 'Partial list',
+      _SessionFilter.absent => 'Absent list',
+      _SessionFilter.all => null,
+    };
     return AdaptiveScaffold(
       title: 'Session',
       actions: [
@@ -186,17 +237,35 @@ class _SessionDetailScreenState extends ConsumerState<SessionDetailScreen> {
                 spacing: ProxSpacing.sm,
                 runSpacing: ProxSpacing.xs,
                 children: [
-                  VerdictBadge(
+                  SelectableVerdictBadge(
                     status: ProxStatus.marked,
                     label: 'Present $present',
+                    selected: _filter == _SessionFilter.present,
+                    semanticLabel: 'Show present list',
+                    onTap: () => setState(() => _filter =
+                        _filter == _SessionFilter.present
+                            ? _SessionFilter.all
+                            : _SessionFilter.present),
                   ),
-                  VerdictBadge(
+                  SelectableVerdictBadge(
                     status: ProxStatus.late,
                     label: 'Partial $partials',
+                    selected: _filter == _SessionFilter.partial,
+                    semanticLabel: 'Show partial list',
+                    onTap: () => setState(() => _filter =
+                        _filter == _SessionFilter.partial
+                            ? _SessionFilter.all
+                            : _SessionFilter.partial),
                   ),
-                  VerdictBadge(
+                  SelectableVerdictBadge(
                     status: ProxStatus.absent,
                     label: 'Absent $absent',
+                    selected: _filter == _SessionFilter.absent,
+                    semanticLabel: 'Show absent list',
+                    onTap: () => setState(() => _filter =
+                        _filter == _SessionFilter.absent
+                            ? _SessionFilter.all
+                            : _SessionFilter.absent),
                   ),
                 ],
               ),
@@ -228,16 +297,56 @@ class _SessionDetailScreenState extends ConsumerState<SessionDetailScreen> {
                 expanded: true,
               ),
               const SizedBox(height: ProxSpacing.md),
-              const ProxSectionHeader(
-                title: 'Attendance',
-                padding: EdgeInsets.zero,
+              // Active list name centred on the same line as the title
+              // (overlay, so no extra row); `all` shows none.
+              Stack(
+                alignment: Alignment.center,
+                children: [
+                  const ProxSectionHeader(
+                    title: 'Attendance',
+                    padding: EdgeInsets.zero,
+                  ),
+                  if (listWord != null)
+                    IgnorePointer(
+                      child: Text(
+                        listWord,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: ProxType.body(color: c.contentPrimary)
+                            .copyWith(fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                ],
               ),
               const SizedBox(height: ProxSpacing.md),
-              if (persons.isEmpty)
+              if (persons.isEmpty && absentEntries.isEmpty)
                 const ProxEmptyState(message: 'Nobody listed in this session.')
+              else if (_filter == _SessionFilter.absent)
+                if (absentEntries.isEmpty)
+                  const ProxEmptyState(
+                      message: 'Nobody absent — everyone on the roster '
+                          'is marked in this session.')
+                else
+                  for (final m in absentEntries)
+                    Padding(
+                      key: ValueKey<String>('absent-${m.email}'),
+                      padding:
+                          const EdgeInsets.only(bottom: ProxSpacing.sm),
+                      child: StudentCard(
+                        name: m.name.isNotEmpty ? m.name : m.email,
+                        subtitle:
+                            '${ticksForWindows(_record.windows, m.email)} · ${rosterSubtitle(m.roll, m.email)}',
+                      ),
+                    )
+              else if (visiblePersons.isEmpty)
+                ProxEmptyState(
+                    message: _filter == _SessionFilter.partial
+                        ? 'No partials in this session.'
+                        : 'Nobody present in every round.')
               else
-                for (final email in persons)
+                for (final email in visiblePersons)
                   Padding(
+                    key: ValueKey<String>('person-$email'),
                     padding:
                         const EdgeInsets.only(bottom: ProxSpacing.sm),
                     child: StudentCard(
@@ -253,3 +362,10 @@ class _SessionDetailScreenState extends ConsumerState<SessionDetailScreen> {
     );
   }
 }
+
+/// Attendance filter behind the tappable Present/Partial/Absent badges.
+/// Entry defaults to [present]; tapping a badge narrows to that verdict,
+/// tapping the selected one again returns to the combined [all] view.
+/// Badges render via the shared [SelectableVerdictBadge] (visible
+/// selected ring).
+enum _SessionFilter { all, present, partial, absent }

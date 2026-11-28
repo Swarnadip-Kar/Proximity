@@ -25,7 +25,9 @@ import 'package:proximity_app/core/ble_radio.dart';
 import 'package:proximity_app/core/cloud_sync.dart';
 import 'package:proximity_app/core/device_store.dart';
 import 'package:proximity_app/core/enrollment.dart';
+import 'package:proximity_app/core/security/user_presence.dart';
 import 'package:proximity_app/core/host_driver.dart';
+import 'package:proximity_app/core/relay_policy.dart';
 import 'package:proximity_app/core/student_driver.dart';
 import 'package:proximity_app/design/app_theme.dart';
 import 'package:proximity_app/design/tokens.dart';
@@ -82,6 +84,7 @@ List<Override> _ov({LinkedIdentity? linked = _linked}) => [
           store: ref.watch(deviceStoreProvider),
           verifier: FakeFaceVerifier(),
           deviceKey: FakeDeviceKey(),
+          presenceGate: FakePresenceGate(),
         ),
       ),
     ];
@@ -118,6 +121,11 @@ Future<void> _settleShort(WidgetTester t) async {
 }
 
 void main() {
+  // Stub memory reader (see account_photo_test): the student shell arms
+  // the relay policy on mount, whose real 2 s timeout never advances
+  // under FakeAsync.
+  setUp(() => RelayMemReader.read = () async => <String, Object?>{});
+  tearDown(() => RelayMemReader.read = readRelayMemory);
   group('shells + tabs landscape (tab bar intact)', () {
     for (final size in [const Size(740, 360), const Size(844, 390)]) {
       testWidgets(
@@ -264,7 +272,10 @@ void main() {
       await t.pumpWidget(_app(const DeviceConfirmStep()));
       await t.pumpAndSettle();
       expect(t.takeException(), isNull);
-      await t.scrollUntilVisible(find.text('Continue'), 200);
+      // Already-enrolled fixture (linked matches the auth account), so the
+      // CTA reads 'Continue to app' — reachability of the page CTA is what
+      // this pins, not the unenrolled 'Continue' copy.
+      await t.scrollUntilVisible(find.text('Continue to app'), 200);
       expect(t.takeException(), isNull);
 
       await t.pumpWidget(_app(const AccountKeyStep()));
@@ -320,16 +331,15 @@ void main() {
       await t.pump();
       expect(t.takeException(), isNull);
       final feedRect = t.getRect(find.byKey(const Key('feed')));
-      // Height-first letterbox: feed fills the Stack height (250 minus the
-      // preview top offset), bars on sides. Preview rides low by xxl.
-      expect(feedRect.top, moreOrLessEquals(ProxSpacing.xxl, epsilon: 1));
-      expect(feedRect.height,
-          moreOrLessEquals(250 - ProxSpacing.xxl, epsilon: 1));
+      // Height-first letterbox: feed fills the Stack height (full 250 —
+      // below-app-bar layout has no ride-low offset), bars on sides.
+      expect(feedRect.top, moreOrLessEquals(0, epsilon: 1));
+      expect(feedRect.height, moreOrLessEquals(250, epsilon: 1));
       expect(feedRect.width / feedRect.height,
           moreOrLessEquals(4 / 3, epsilon: 0.01));
       // Overlay oval tracks the video box (same fractions the overlay
       // derives via guideRectForAspect — no new aspect logic).
-      final box = Size(740, 250 - ProxSpacing.xxl);
+      final box = Size(740, 250);
       final video =
           CaptureOverlay.previewRectFor(box, 4 / 3);
       final oval = CaptureOverlay.guideRectForAspect(box, 4 / 3);

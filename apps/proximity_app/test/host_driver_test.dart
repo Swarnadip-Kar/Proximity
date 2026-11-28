@@ -13,6 +13,29 @@ void main() {
         engine: engine ?? ProxBleEngine(radio: FakeBleRadio()),
       );
 
+  test('unknown-pkS pin-refresh hook fires once per throttle window',
+      () async {
+    // Mid-window re-enroll convergence: the first unknown-pkS triggers
+    // the hosting screen's background refresh; repeats inside the
+    // throttle are suppressed; unrelated reasons never trigger.
+    final driver = makeDriver();
+    var calls = 0;
+    driver.onUnknownPkSHook = () => calls++;
+    driver.noteUnknownPkSForPinRefreshForTest(
+        's@x.in', 'unknown-pkS|pin-mismatch presented=eaefb0c3…');
+    expect(calls, 1);
+    driver.noteUnknownPkSForPinRefreshForTest(
+        's@x.in', 'unknown-pkS|pin-mismatch presented=eaefb0c3…');
+    expect(calls, 1);
+    driver.noteUnknownPkSForPinRefreshForTest('s@x.in', 'confirmed|ok');
+    expect(calls, 1);
+    driver.unknownPkSRefreshThrottle = Duration.zero;
+    driver.noteUnknownPkSForPinRefreshForTest(
+        's@x.in', 'unknown-pkS|pin-mismatch presented=eaefb0c3…');
+    expect(calls, 2);
+    await driver.endHosting();
+  });
+
   test('manual entry before any window marks round 1 immediately', () async {
     // Windows always number from 1, so a pre-Start manual entry lands in
     // round 1 at once: visible immediately, captured by drafts, and the
@@ -127,17 +150,18 @@ void main() {
   test('stopWindow grace still accepts proofs, then closes', () async {
     // The reported "linger but can't mark": Stop ends rotation, but the
     // server window stays OPEN for the grace — a proof on the wire still
-    // marks — and only then hard-closes.
+    // marks — and only then hard-closes. Professors never scan (Option
+    // A): the radio stays off from window open through grace end.
     final radio = FakeBleRadio();
     final engine = ProxBleEngine(radio: radio);
     final driver = makeDriver(engine: engine)
       ..scanLinger = const Duration(milliseconds: 300);
     await driver.startHosting(classLabel: 'CS101', port: 0);
     await driver.startWindow(1);
-    expect(radio.scanning, isTrue);
+    expect(radio.scanning, isFalse);
     await driver.stopWindow();
-    // Scan held past the stop (hints resumed in parallel)…
-    expect(radio.scanning, isTrue);
+    // No scan held past the stop (hints resume advertising in parallel)…
+    expect(radio.scanning, isFalse);
     expect(driver.windowLive, isTrue);
     await Future.delayed(const Duration(seconds: 1));
     // …then window closed and scan released, retake-safe.

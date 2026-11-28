@@ -7,8 +7,7 @@
 //   enroll_capture_session.dart — camera seam + session driver (open/close,
 //     classify-fill loop, save, dispose, timers; relocated verbatim).
 //   enroll_capture_sections.dart — section widgets (bare preview
-//     surface, bottom bar, slot top-up, blocked card).
-// No driver state, no timers, no camera calls live here: the State mixes
+//     surface, bottom bar, slot top-up, blocked card).// No driver state, no timers, no camera calls live here: the State mixes
 // in [EnrollCaptureSessionDriver] and reads it through its public getters.
 //
 // Preview fidelity (squish fix, hardened 2026-09-10 — see
@@ -26,16 +25,17 @@
 // inset + SafeArea; toast + bottom bar are SafeArea-seated).
 //
 // Overlay contract (see `## Overlay redesign` in INTEGRATION_LOG): ONE
-// slim progress bar pinned below the app bar (overall completion), ONE static oval + ONE glowing green comet —
+// slim progress bar filling the preview bottom edge (overall completion),
+// ONE static oval + ONE glowing green comet —
 // bright head plus short fading tail —
 // (live head-position target for the next unfilled angle), ONE prompt
-// below the oval (rotate slowly, follow the glow) — no dots, no labels,
+// above the oval (rotate slowly, follow the glow) — no dots, no labels,
 // no extra rings/progress arcs. Provenance: Apple Face ID enrollment
 // (one imperative + rim progress) and Tobii "follow the target"
 // calibration (one target, 5 points, repeat missing).
 // Under the paint, buckets keep filling opportunistically
-// (EnrollBucketFill.classifyInto on one readPose per still); the top bar
-// is the sole completion indicator. Rejects stay SILENT in-UI
+// (EnrollBucketFill.classifyInto on one readPose per still); the bottom
+// bar is the sole completion indicator. Rejects stay SILENT in-UI
 // (BleLog only). Under reduced motion the sweep timer never starts and
 // the comet parks statically at the target with a minimal tail.
 //
@@ -63,6 +63,7 @@ import 'enroll_capture_sections.dart';
 import 'enroll_capture_session.dart';
 import 'enroll_flow.dart';
 import 'enroll_widgets.dart';
+import 'flash_assist.dart';
 import 'setup_step_scope.dart';
 
 export 'enroll_capture_session.dart';
@@ -88,18 +89,11 @@ class _EnrollCaptureScreenState extends ConsumerState<EnrollCaptureScreen>
   @override
   void initState() {
     super.initState();
+    // Key restore happens inside the session open ([_openCamera] restores
+    // before the camera permission prompt and the key gate), so a rescan
+    // after restart — or the Accounts Re-scan entry — never meets a
+    // keyless draft. No second reconcile here: one owner, no race.
     initCaptureSession();
-    // Rescan-after-restart: a fresh controller holds no key (`_keys` null,
-    // `pkHex` empty) even though this device stores one, so Save would
-    // fail-closed with "Generate the device key first". Reconcile the
-    // current session here — same-account is a no-op when keys are already
-    // loaded, and a stored key restores before the user finishes scanning.
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      unawaited(ref
-          .read(enrollmentControllerProvider.notifier)
-          .refreshFromAuth());
-    });
   }
 
   @override
@@ -154,28 +148,39 @@ class _EnrollCaptureScreenState extends ConsumerState<EnrollCaptureScreen>
     final total = slotTotal;
     final reduced = ProxMotion.reduced(context);
     // Message for the preview's fail branch (denied / failed / no-key).
+    // Locked (enrollment doc found, key behind the lock) gets unlock +
+    // retry copy instead of the generate-first copy — same distinction
+    // the enrollFace key gate draws.
     final previewMessage = isFailed
         ? (isDenied
             ? 'Camera permission is needed for the face check — allow it in settings, then come back. Nothing is enrolled yet.'
             : 'The camera did not start — nothing is enrolled yet. Go back and try again.')
-        : 'Generate the device key on the previous screen first — the face capture seals to it.';
+        : restoreLocked
+            ? 'Couldn’t unlock this device’s key — approve the phone prompt, then try again.'
+            : 'Generate the device key on the previous screen first — the face capture seals to it.';
+    // Flash assist (dark room): graded ring-light level + window
+    // brightness via the sync shell below (restored after). Live room
+    // evidence where available (sensor, else preview frames — same
+    // mapping, same contract, both platforms), capture-brightness
+    // fallback otherwise — pure derivation, no new timers here.
+    final assist = flashAssist;
+    final level = flashLevel;
     // Fail-closed preview states (frozen copy): denied / failed / no-key
     // replace the feed; the opening spinner shows until open completes.
     final failMessage =
         isDenied || isFailed || (!isOpening && noKey) ? previewMessage : null;
-    // `## Edge-to-edge capture`): the preview extends behind the status
-    // bar and the app bar — transparent overlay app bar, body fullscreen
-    // behind it. Cancel stays wired to the existing [_cancel] nav
-    // (STEP-SCOPE intact); the overlay top bar clears the app bar via
-    // `overlayTopInset` + SafeArea while the video paints under it.
+    // Preview sits BELOW the app bar (opaque, default theme bar — the
+    // feed never paints under chrome): body starts under the bar, and the
+    // oval is derived from the undistorted video box only. Cancel stays
+    // wired to [_cancel].
     return Scaffold(
-      extendBodyBehindAppBar: true,
+      // No editable text lives on this screen (and entry unfocuses on the
+      // way in): the keyboard must never resize/squish the preview.
+      resizeToAvoidBottomInset: false,
+      extendBodyBehindAppBar: false,
       extendBody: true,
       appBar: AppBar(
         title: const Text('Face capture'),
-        backgroundColor: Colors.transparent,
-        elevation: 0,
-        scrolledUnderElevation: 0,
         actions: [
           // Cancel is label-truthful in every state: dispose the session
           // camera and enroll nothing (fail-closed). Dispose-safe: pop
@@ -188,13 +193,15 @@ class _EnrollCaptureScreenState extends ConsumerState<EnrollCaptureScreen>
       ),
       body: Column(
         children: [
-          // Preview region (audit vs FaceCaptureScreen in
-          // lib/screens/face_capture.dart — no SafeArea in either camera
-          // path (no double-apply); THIS screen now extends behind the
-          // status bar + transparent overlay app bar (extendBody +
-          // extendBodyBehindAppBar true, same AppBar height, Cancel
-          // unchanged) so the preview fills edge-to-edge — the still
-          // modal keeps its own opaque chrome (out of scope, untouched).
+          // Brightness shell for the flash assist: maxes the window while
+          // the session is dark, restores after (renders nothing itself).
+          FlashAssistSync(
+            active: assist,
+            control: ref.read(enrollScreenBrightnessProvider),
+          ),
+          // Preview region (below the opaque app bar — no SafeArea in
+          // either camera path (no double-apply); the body starts under
+          // the bar so the feed never slides under chrome.
           // Squish fix (2026-09-10 breakup): the feed renders letterboxed
           // (AspectRatio on the controller's own ratio, plain bars) — never
           // stretched, never cover-cropped. Kept deviations, one line each:
@@ -203,8 +210,8 @@ class _EnrollCaptureScreenState extends ConsumerState<EnrollCaptureScreen>
           // (c) Null-controller placeholder (test fake only, never on-device).
           // (d) THE shared single-oval overlay + save-error toast — no
           //     dots, no per-angle labels.
-          // (e) Mid-flow chrome lives in the overlay (top bar + oval +
-          //     single prompt); the bottom bar stays empty mid-flow.
+          // (e) Mid-flow chrome lives in the overlay (bottom fill bar +
+          //     oval + single prompt); the bottom bar stays empty mid-flow.
           // (f) Validated Continue / save-error Try-again + shared hidden
           //     top-up (back-nav stable).
           // (g) Blocked path uses ProxScreen (no camera, shared shell).
@@ -227,15 +234,39 @@ class _EnrollCaptureScreenState extends ConsumerState<EnrollCaptureScreen>
               nextAngle: nextAngle,
               // Verified 5 via faceEnrollSlots, never hardcoded.
               totalAngles: faceEnrollSlots.length,
-              statusLine: enrollCapturePrompt,
+              // Dark stall (3 consecutive dark probes): the overlay prompt
+              // becomes the move-to-light line — a dark room needs an
+              // unmissable instruction, not the angle guidance (which
+              // returns as soon as a bright probe lands). Faceless/no-fill
+              // stall (pose blind, or spinning with no fills): the nudge
+              // below. Bright/unknown sessions never take any branch.
+              statusLine: darkStall
+                  ? 'Too dark — move to brighter light'
+                  : ((fillStall || blindStall)
+                      ? 'No good capture yet — face the lens in brighter light'
+                      : enrollTargetPrompt(targetSlot)),
               sweepAngle: reduced ? null : sweepValue,
               saveError: saveError,
               saveMessage: st.message,
+              // Live guidance wheels: the ordered target + latest head
+              // angles ride the overlay; capture verdicts stay in the
+              // driver (wheels never accept, the loop does).
+              targetSlot: targetSlot,
+              liveYaw: liveYaw,
+              livePitch: livePitch,
+              // Locked key gate (not a missing key): in-place retry that
+              // re-runs restore + camera open (re-prompts past cooldown).
+              restoreLocked: restoreLocked && failMessage != null,
+              onRetryRestore: () => retryRestoreAndOpen(),
+              // Ring-light level while the session believes it is dark
+              // (graded by measured darkness — see [flashLevel]; preview
+              // geometry untouched).
+              flashLevel: level,
               // The toast owns the message on error — hide the rotating
               // prompt so the two never stack on small preview areas.
               promptVisible: !saveError,
-              // Clears the transparent overlay app bar above.
-              overlayTopInset: kToolbarHeight,
+              // No inset: the bar is opaque and the body starts below it.
+              overlayTopInset: 0.0,
             ),
           ),
           // Bottom bar: validated shows Continue, save-error shows
@@ -247,6 +278,8 @@ class _EnrollCaptureScreenState extends ConsumerState<EnrollCaptureScreen>
             saveError: saveError,
             saving: isSaving,
             recaptureSlot: recaptureSlot,
+            // Live vitality + target readout under the button slot.
+            liveReadout: liveReadout,
             onRecapture: recaptureSlot == null
                 ? null
                 : (slot) => retrySlot(slot),

@@ -3124,3 +3124,209 @@ Scope: field photo proved the iQOO still runs a pre-`0bb9216` binary (`cert0:207
 - Enroll render fixture updated to the realistic post-fix refusal (spent RKP `attest-cert-1`, leaf `unchecked-leaf`).
 
 Verify: `dart test` protocol 224/224 (incl. 4 new factory/leaf tests); app attestation 12/12; `dart analyze` clean on touched files. OPERATOR: ship a fresh APK from this tree to the iQOO and re-tap Save; expect `eng=rkf50-leafSkip-factoryExpIgnore` + `unchecked-leaf`.
+
+## Field batch 4: face trigger vs BLE sighting, roster overlap, face stall, fingerprint loop, classroom range (2026-09-16)
+
+Scope: field report (Android-to-Android) — auto face-scan fires reliably but
+signing often fails `no-ble-sighting`; Verified/Late pills cover student
+names on prof roster; face screen sticks after first fail; fingerprint
+prompts on every prove (screen before face scan). Five reviewable commits.
+
+- Trigger contract (docs only): auto face-scan is WiFi (`POST /waiting` +
+  2s `GET /window` poll → `_advanceToFace` → post-frame `_scheduleAutoScan`),
+  never BLE. BLE gates discovery (IP hints) + the prove sighting. Reliable
+  scan + failing prove = WiFi up + BLE down, not a trigger bug.
+- fix(prof-roster): Late + trust tag moved to a left-aligned footer Wrap
+  below name/email/trail (same rule as browse tiles); title line carries no
+  pills. Root cause: two pills in the title Row left ~120px for names on
+  360dp phones.
+- fix(face): `_resetFaceRetryBudget()` on every new session (join, waiting
+  entry, explicit Scan tap, needs-review retry). Root cause: tries/deadline
+  reset only on join, so a spent 7s window left later taps single-shot.
+  Capture sheet: Cancel stays enabled through in-preview retries; transient
+  failure re-arms Capture as `Try again` instead of permanent disable.
+- fix(auth): SecureDeviceStore caches enrollment + installId per process
+  (writes invalidate) + 5s failure cooldown; transport prove() memoizes
+  dSigFor per (ticket,j,hash) — one HW sign per prove call instead of up to
+  3. Root cause: both reads share the biometric-gated FSS instance and were
+  re-read per face check + per prove rotation; cancel swallowed as null fed
+  the auto-retry hammer + restore-detected mislabel.
+- fix(ble, uniform): `kRssiDirectDbm` -70 → -75 (classroom LOS ~8-10m,
+  through-wall still ≤-85; active relay out of scope — face + device key +
+  single-use + freshness + TLS binding are the real gates); student response
+  burst 3x ~350ms (strongest wins); Android scan LOW_LATENCY/allMatches
+  (other platforms ignore the block — no TX knob in universal_ble 2.2.0);
+  server `sightingGrace` 4s → 6s. All policy in shared Dart — identical on
+  every platform/fleet mix. `PROXIMITY_DESIGN.md` §§5.3/9 updated.
+
+Verify: protocol 224/224 incl. updated -75 boundary tests; transport full
+suite green; ble engine green; app roster/secure-store/face suites green;
+`flutter analyze` clean on touched files.
+
+## Option A Pure WiFi/TCP Proving + Multi-Tick Professor Signatures + Hardware & Biometric Stability (2026-09-30)
+
+Scope: Large lecture hall (100–500 students) scalability overhaul, resolving the contradiction between forward mesh relay and strictly local BLE responses, eliminating BLE broadcast storms and proving stalls, multi-tick professor signatures to tolerate network/clock jitter, idempotent duplicate confirmations, Android native hardware ID, and biometric fallback.
+
+- Option A Pure WiFi/TCP Proving (protocol, transport, ble, app):
+  - Root cause resolved: In 500-seat lecture halls, the professor's challenge C_j reaches back rows via intermediate student relays (hop 0 -> 1 -> 2 -> 3). However, student reverse BLE response beacons were strictly local and never relayed (to avoid broadcast storms). Consequently, back rows (10–30m away) could never reach the professor's BLE receiver directly, causing systematic `no-ble-sighting` failures. Furthermore, 100–500 phones simultaneously advertising BLE response bursts saturated the 2.4 GHz channel, collided with WiFi on shared antennas, and caused proving hangs due to 6s server polling waits.
+  - Proving model: Physical classroom presence is cryptographically proven by possession of the 10-second rotating air-gapped challenge C_j (emitted exclusively over 2.4 GHz BLE radio in the classroom) + live on-device face scan (>= 0.85) + hardware device key attestation (pkD, dSig) + TLS channel binding.
+  - Dropped mandatory return BLE sighting requirement in `verifyProve` (`protocol/verify.dart`).
+  - Removed student response advertising bursts (`advertiseStudentResponse`) from student driver; students only listen to BLE and mesh relay professor challenges C_j and IP hints continuously.
+  - Removed server-side `_awaitSighting` polling loop and `no-ble-sighting` wait from `transport/server.dart`. Proving is fast, deterministic pure HTTP/TLS POST (500 proves process in 261ms).
+  - Dead code and tests removed across protocol, transport, and app driver.
+
+- Multi-Tick Professor Signatures & Idempotent Confirmation:
+  - In `/window`, professor pre-signs multiple contiguous ticks (j, j-1, j-2, j-3) to tolerate clock drift and network jitter between token fetching and proving.
+  - Added idempotent duplicate confirmation in `/prove` for tickets that have already been marked in the current round.
+
+- Native Hardware ID & Biometric Keystore Stability:
+  - Biometric fallback: Configured `BiometricPrompt` fallback to `biometricOrDeviceCredential` in `secure_store_options.dart` and `secure_store.dart` for PIN/Pattern devices or devices without fingerprint hardware. Added key re-generation cleanup on invalidation in `hw_device_key.dart`.
+  - Device Hardware ID Parity: Implemented native `Settings.Secure.ANDROID_ID` via MethodChannel in `MainActivity.kt` (resolving `device_info_plus` returning shared ROM `Build.ID` on Android) and clean explicit platform branching in `device_hardware_id.dart`. Android queries the native channel with fail-soft fallback, while iOS directly queries Apple's native `UIDevice.current.identifierForVendor` via `device_info_plus` without throwing blind `PlatformException`s.
+
+- UI & Camera Lifecycle Fixes:
+  - Added `WidgetsBindingObserver` in `face_capture.dart` to cleanly unmount/re-initialize camera on app background/pause, preventing surface texture crashes.
+  - Fixed round 1 reset in `take_attendance.dart` where `live = false` triggered premature navigation.
+  - Added null-safety guards for `packAir` and `packAirV3` in `engine.dart` and `relay.dart`.
+
+Verify: protocol tests 224/224 pass; transport tests 68/68 pass; student driver tests 23/23 pass; `dart analyze` and `flutter analyze` clean with 0 issues.
+
+## Reliability + enrollment-storage follow-ups (2026-09-30)
+
+Field follow-up to Option A: six small commits closing the bugs Option A exposed or left behind.
+
+- fix(store) `6cf3a52` — secure-storage crypto recovery. Root cause of the field `Save failed: PlatformException(...IllegalBlockSizeException...)`: the strong + credential FSS configs shared `storageNamespace prox_enroll`, so their KeyStore alias/IV/blob clobbered each other (post-auth `doFinal` throw); lock-set changes orphan the blob the same way. Fallback moved to `prox_enroll_cred`, failures fall across slots with a persisted tier hint (`prox.secure.tier.v1`), total failure throws an honest actionable copy (no Java stack in the banner). Save keeps `faceDone` on persist-only failure so retry stays enabled. Pattern/PIN-lock phones now enroll via the cred slot (honest `standard` tier); HW DKey still needs real secure hardware by design.
+- fix(prove) `4239471` — corrupt ACK retries the next rotation. `Sig_p` verifies pre-POST, so a bad ACK is corrupt bytes, never a fake; non-suspicious `_TryNext` (never feeds the 6-strike fake-professor tripwire).
+- perf(store) `5ee8ef1` — `StoredEnrollment.toJson` drops the duplicated `attestationChain` alias (reader still accepts both keys), halving every biometric-gated write.
+- fix(face) `a7b1e0a` — camera resume: pause parks + setStates away from the preview, resume restarts when controllerless (the old guard returned early on null `_ctl` = black screen on reopen), starts are single-flighted, backgrounded inits are dropped.
+- fix(nav) `8be4c06` — live-screen teardown bounded at 10 s in `_leave`/`_endAttendance` so a hung radio/save delays back-nav but never wedges it.
+- chore(ble) `cb4b79b` — retired `advertiseStudentResponse` + burst fields + `_advExclusive` + heard-address bookkeeping (dead since Option A); 2 engine tests + 1 integration-test hunk updated. Server keeps hearing legacy responses for mixed fleets.
+
+Not bugs (verified, no change): prof pin list showing N keys is TOFU by design (ephemeral per-session `pkP`, capped at 8 in `uploadProfKey`); MAC-address device ID is infeasible (Android 6+/10+ and iOS never expose the radio MAC to apps — ANDROID_ID/`identifierForVendor` stays); TTL stays (hop cap only, never the unreliability source).
+
+Verify: app suite 1195/1195; ble 36/36; `flutter analyze` clean on all touched files. `PROXIMITY_DESIGN.md` §§5.3/6.1/6.2/7/7.3/9 updated to Option A reality.
+
+## Prompt-free launch + honest unlock + scan-free professors (2026-09-30)
+
+Field report: opening the app pops a biometric prompt that back/Cancel bypasses. Investigation: no app-lock exists — the prompt is `main()` reading the biometric-gated enrollment at startup (`SecureDeviceStore.readEnrollment` → native `BiometricPrompt`), kept fail-open for sims. Dismissal just starts the app de-identified; secrets stay encrypted and prove/enroll re-prompt per operation, but hosting/records were never behind biometrics at all — theater that trained dismissal.
+
+- fix(entry) — no prompt at launch: `main()` no longer reads enrollment (preseed always null); the student-shell resolve unlocks on entering the student area. New `attemptUnlockIdentity` tri-state (`linked`/`empty`/`dismissed`, prompt-cancel detected best-effort); a dismissed prompt parks locked on Accounts with locked-tab-tap retry instead of auto-pushing setup for an enrolled user. 5 new `entry_relink_test` cases.
+- perf(ble) — professors stop scanning: the return-sighting lookup is advisory-only (`verifyProve` never refuses on `no-sighting`) and students transmit nothing, so a window-long scan bought drain + a confusing `BLE scan active` line. `startWindow`/`stopWindow` scan-free; `engine.stop()`/`stopScanOnly()` retired post-grace API simplified to `stop()`.
+- Behavior notes: prof `sightings` wiring stays (returns null → `no-sighting` rule in logs); `matchResponse` kept for tests; no mixed fleet assumed (testing phase) — stale-version interop explicitly not preserved.
+
+Verify: app suite 1200/1200 (incl. 5 unlock tri-state + updated grace expectations); ble 36/36; `flutter analyze` clean on all touched files.
+
+## Same-phone reclaim repair + install-id durability (2026-09-30)
+
+Field report: `This Gmail was enrolled on another device` on the SAME phone (reinstall / new login). Root causes, both client-side (server rules `isSamePhoneReclaim` + transaction `resolveStudentClaimWrite` were already complete and pinned by tests):
+
+- fix(claim) `87a22b3` — the enroll pre-claim verdict never passed `localDeviceId`, so ANY installId change died at the pre-claim with the misleading cooldown refusal before the reclaim-capable transaction was reached. The stable phone id is now fetched before the verdict and the same value rides the claim doc; reclaim grants log.
+- fix(claim) `64a12b0` — `getOrCreateInstallId` swallowed write failures and cached the phantom id: every claim with it read as "another device" (perpetual cooldown confusion + move-clock restamps on each reclaim). Write failures now throw honestly (unlock-and-retry surfacing; gates treat throws as unknown-stay-put); persist copy made step-neutral.
+- iOS/Android recheck: Android ANDROID_ID (MethodChannel → `device_info_plus` fallback) is per-signing-key per-user — stable across reinstalls, correctly distinct across users/clones; resets only on factory reset. iOS identifierForVendor resets when the LAST vendor app is uninstalled — reinstall-cycle testing on iOS breaks reclaim by platform design (documented limit, nothing code can do). Empty id (`''`) fails soft to pre-reclaim behavior on both.
+
+Verify: app suite 1201/1201 (incl. new phantom-id durability test); `flutter analyze` clean.
+
+## Entry-gate reclaim + shared evidence helper (2026-09-30)
+
+Field report persisted: same-phone cooldown refusal. The enrollment pre-claim fix missed its twin — `entryStudentGate` (registration/Continue) verdicts without `localDeviceId` too. Both sites now share `evaluateStudentClaimWithEvidence` (single call shape, omission structural) and cooldown refusals log prefix-only facts (install pair, device presence/match) so the next field report is instantly diagnosable. Helper pinned by matrix tests (reclaim/omit/deny combinations).
+
+Verify: claim/device-identity suites green; `flutter analyze` clean.
+
+## Stale-pin self-heal + installer-trust messaging + cumulative Class N (2026-09-30)
+
+Field batch: `unknown-pkS|pin-mismatch` refusals after mid-class re-enrolls, `tampered or re-signed` blocks persisting under the pilot flag, and new sessions reading `Class 1` after conducted sessions.
+
+- fix(pins) — both sides stalled on stale pins (prof refused all session, student died terminally). Student retries the next rotation on `unknown-pkS` (server answered — non-suspicious, window-close still bounds the loop); prof fires a debounced (60s) background directory-pin refresh via the hosting screen's `onUnknownPkSHook` so the next rotation marks. Hook clears on `endHosting`; `FakeHostDriver` stubbed. New hook throttle test.
+- fix(integrity) — the tampered bit merged two causes (untrusted installer on a non-pilot binary vs genuine re-sign; pilot waives only the former), so "flag used but still blocked" always read as re-sign. Verdicts now carry `installerUntrusted` + `pilot` context (excluded from the frozen 5-signal dSig hash); installer-only taints name the `--dart-define=PROX_PILOT_SIDELOAD=true` rebuild remedy in the enroll refusal + device card, SEC logs show pilot state. Genuine re-sign copy unchanged (never waived).
+- fix(roster) — new visits numbered rounds from 1 (`Class 1` on the 10th session). Header now adds completed history sessions (own draft excluded) to the in-visit round, display-only; round identity/logic untouched. New offset widget test.
+- feat(session)+test(roster) — present-first filter defaults (user UI change) committed; entry-behavior tests updated to match.
+
+Verify: app suite 1207/1207; ble 36/36; `flutter analyze` clean on all touched files.
+
+## Offline-first pin policy: re-key marks with review flag (2026-09-30)
+
+Field log showed `unknown-pkS|pin-mismatch` refusing every rotation with the refresh hook firing but never converging (offline prof): the refusal itself was the internet dependency. Fully-valid proofs under a stale pin now CONFIRM + `unverified-student-key` flag (roster review via faceFlag, `pin-mismatch` log token preserved) — consistent with first-seen TOFU; fake crypto still fails closed upstream. Hook fires on the flag tokens too, clearing the flag on convergence. Deliberate policy change, logged in PROXIMITY_SECURITY.md: pins distinguish first-seen from re-keyed for review, never refuse offline.
+
+Verify: transport 33/33 (stale-pin test restructured across fresh windows — same-j would replay-mask the flag); app 1207/1207; protocol 224/224; `flutter analyze` clean.
+
+## Test-hang root cause + e2e reclaim proof (2026-09-30)
+
+Full-suite runs hung on `setup_claim_denial_test`: the new device-id fetch awaits native channels whose Timer deadlines freeze under flutter_test FakeAsync (no pump → 4s timeouts never fire). `HardwareDeviceIds.source` (IntegrityGate.probe precedent, channel hops bounded to 4s regardless) lets tests script it; 9 files updated, plus the previously-missing proof — same-phone reinstall reclaiming through `upload()` end-to-end, not just the pure verdict.
+
+## Plugin migration off + tampered-only verdict decoded (2026-09-30)
+
+Field logcat on the enroll-blocked phone showed the FSS backup-migration crashing on a fresh biometric namespace (`IllegalStateException: Cipher not initialized` — current cipher built without a biometric CryptoObject, 0 items) with `resetOnError` wiping the Keystore key right after. Per the reporter's call (testing phase, no backward compat needed):
+
+- fix(store) — `migrateOnAlgorithmChange: false` on all three Android FSS configs (`prox_enroll`, `prox_enroll_cred`, `prox_seal`): namespace-per-config IS the migration strategy, so plugin-level migration is pure crash risk. Mismatches now go straight to delete+clean-reinit, risking only already-unrecoverable data. Pinned in options + hardening tests.
+- Verdict hash `a84086a7` decoded locally (`SHA256("v1|r|h|t|e|d")[:8]`): **tampered-only** — no root/hook/emulator/debug. With the pilot flag absent from that binary this is the untrusted-installer taint, which the previous commit's message now names with the rebuild remedy; a genuine re-sign keeps the hard block (never waived). After the FSS wipe that phone holds no enrollment/installId — re-enroll (same-phone reclaim makes it instant); confirm the `pilot-sideload: installer-trust waived` SEC line to prove the flag baked in.
+
+Verify: options/hardening/crypto/migration suites 29/29; `flutter analyze` clean.
+
+
+## Performance + mesh TTL + unlock-copy session (2026-10-01)
+
+Field report: `skipped 84 frames`, black screen/lag on older phones, tap-a-class hangs, BLE storm drowning weak phones, first-open lock confusion ("restore" on phones that were never enrolled).
+
+- perf(ble) — sightings ring-bounded (200, was unbounded ~36k on long browses), `BleLog` batch eviction (was `removeAt(0)` memmove per packet), sub-`-90 dBm` pre-gate + junk never stored, dense auto-sense (`>20 sightings/5s`, relay cap `4/s` sparse / `1/s` dense), passive listen for iOS/low-power (`relay_policy.dart`, linger skipped), relay linger `20s→10s`, scan-callback RSSI pre-filter.
+- perf(ui) — browse 50ms whole-list `setState` (20fps) moved into an empty-state-only `_EmptyRadar` at 200ms; `ValueKey`+`RepaintBoundary` rows; log flush `200ms→500ms` with 200-pending cap + dropped counter.
+- perf(prof) — 1s elapsed `setState` rebuilding the 5-tab `IndexedStack` replaced by a `ValueNotifier` driving only the timer labels; roster rebuilds only on present/waiting change.
+- perf(face) — `ResolutionPreset.max→medium` (mark + enroll), `kMarkingLivenessCaptures 10→5`; follow-up parallel commit scores the burst via one `Future.wait` (~one probe, order-preserving max) — combined, the accept window stops expiring on slow SoCs.
+- perf(join) — optimistic waiting/face paint before `prewarmRadio` (tap no longer frozen on BLE+TLS); startup `AppCheck+Integrity+hydrate` in `Future.wait` (16s→8s worst) + parallel prefs reads; IP-hint probe `0–800ms` jitter.
+- perf(records+radio) — export-center union hoisted (was O(N²)/row), single `utf8.encode`, watchdogs jittered (browse `30s+0–5s`, listen `0–1.5s` on production budgets only — shrunk-budget tests keep their injection schedule).
+- perf(mesh) — TTL on air: v3 flags `b0 relayed / b1 dense / b2..b3 hop / b4..b7 reserved`, originate hop=0, relay hop+1 enforced at `kMaxRelayHop=2`, host `relayed-hopN` rule. Restart-jitter hang caught by `student_driver_test` (jitter shifted the challenge schedule past the injected sighting) → gated on production budgets.
+- perf(air) — single 19B mfg format (`PX 03`) + v1 UUID ticks for CoreBluetooth-displaced stacks only; `v3Tx`/`packAirV3`/18B v2 deleted (testing phase, no compat needed). Net −34 lines.
+- fix(unlock) — dismissed phone prompt now reads unlock-to-continue everywhere (prove receipt, join gates, shell nudge banner + Retry); genuine unseal failures keep `restore detected — re-enroll`.
+- Threading follow-ups (single main isolate is the jank core): attestation X.509 via `compute` (prove+enroll); history codec + matrix/export via `compute` with spawn-tax thresholds (8 sessions / 256 KB / 40 records stay sync — a records test proved spawning for a 2-session export costs more than the work); professor burst via warm `VerifyWorker` isolate (single-use claimed on main first; the retake test caught a claimed-vs-expected window mirror bug pre-commit); avatars decode at ~2× display size; glass blur off on warmed low-end signal. Face/ML stay on main by platform constraint (plugin isolate SIGABRTs) — minimized, not moved. First-open "restore" on biometric-poor phones was dismissal parking + installId mint refusal, not a real restore.
+
+Verify: protocol 225/225; ble 38/38 (incl. scan-duty contract test); transport 73/73 (incl. 5 worker parity tests); storage 19/19; app 1238/1238 (incl. 9 relay-policy + 5 records-isolate tests); `flutter analyze` clean on all touched files (one pre-existing info in `host_driver.dart`); `flutter build web` green. Follow-up `fix(tests)`: the 9 app failures root-caused (FakeAsync-hung hardware-id reads ×8 + stale exact CTA finder ×1) and fixed; my own policy-timeout Timer stalled 2 shell suites the same way — injectable reader added.
+
+
+## Perf follow-up: overlap + prewarm + scan duty (2026-10-01)
+
+Five small reviewable commits on top of the session above (all verdict-preserving; no wire/format change):
+
+- perf(enroll) `0f9f2be` — `enrollFace` starts the pose read + liveness probe before the first await (was serial); pose evaluated first, fail-closed; a pose refusal abandons the in-flight probe. Capture loop untouched (its pose-first filter intentionally skips the scorer on wasted stills).
+- perf(enroll) `1b6fe97` — prewarm FaceNet `init()` + new `HeuristicLivenessGate.prewarm()` (no-op web stub) fire-and-forget at session camera open; failures retry on first use.
+- perf(ble) `9e76af5` — `lowDuty` through `BlePlatformDelegate.startScanning` (default false): browse scans `balanced`, listen/prove keeps `lowLatency/allMatches/aggressive/max`; duty is sticky across watchdog + BT-back-on restarts. Pinned by `FakeBleRadio.lastLowDuty` engine test (ble 37/37 → 38/38).
+- perf(marking) `c416124` — `checkFaceAny` scores the liveness burst via one order-preserving `Future.wait` (ties keep first, unreadable skips); matcher still runs once on the winner.
+- perf(marking) `d7e7720` — same prewarm at `FaceCaptureScreen` open for the marking burst.
+
+Deliberately deferred (see discussion): VerifyWorker pool (single-isolate pinned by test, no saturation measured — run `load_test.dart` first), parallel plugin calls (SIGABRT class, serial is load-bearing), decode-once sharing (plugin takes paths, not bytes; input pipelines are accuracy-load-bearing), timer coalescing (behavior-sensitive).
+
+Verify: `dart test` ble 38/38; app targeted suites green (enrollment+liveness+face 99, browse 5, capture 39, marking/crash 38); `flutter analyze` clean on touched files. Full `flutter test` not re-run.
+
+- feat(store) `prompt-free Keystore storage + presence at Save` — fleet fix for the 2026-10-02 field crash (RZCR90BC14A, Continue-as-student → FSS worker-thread StackOverflow FATAL): KeyStore2-strict devices throw UserNotAuthenticatedException at auth-bound cipher.init BEFORE any prompt; FSS v11 misclassifies it as corruption and wiped into a fatal loop. Single prompt-free slot (`prox_store`, RSA wrap; iOS this-device-only Keychain, no biometric flag; resetOnError:false everywhere); explicit local_auth presence (biometric-or-credential) only at enrollment Save; HW DKey grant + face + server claim still gate all use. Drops the prompt-era machinery it obsoletes (dual slots, tier/proven-empty hints, prompt single-flight + cooldowns, dismissal parks/nudges, contradiction rule, readEnrollmentRetry, Dismissed/Unavailable). Reads: null = absent, StateError = unknown/park. Verify: full `flutter test` 1284 green; `flutter analyze` clean (2 pre-existing infos).
+
+## Capture brightness + overlay pass (2026-10-03)
+
+Field-driven enroll/marking hardening (tester-directed, all warn-then-gate intact — no spoof gate weakened):
+
+- fix(brightness) — back navigation stranded max window brightness (same Activity window survives the pop) and Android reported "controlled by another app": Dart clamped system-follow (-1) to 0-darkest and skipped unknown restores, native coerced into 0..1. Now -1 passes through verbatim both sides and unknown restores clear to system.
+- Live room tracking — capture brightness is slow (one sample per ~600ms beat, zero while off-target) and AE-compensated (dark stills 58–189 overlap normal 80–100), so two live sources feed the same 0–255 scale/mapping/contract: Android `TYPE_LIGHT` sensor (`ambient_light.dart` EventChannel, ~5Hz pre-AE lux, zero deps, iOS fail-soft) and a throttled preview-frame sampler on both platforms (~3Hz downsampled Y/BGRA mean via `startImageStream`). Evidence priority sensor → frames → crops; ring grades on a log curve (faint in good light, bright in dark), window max fires on the first dark event (`<30 lux`), readout carries the live number every beat. takePicture-during-stream refusal degrades fail-soft (stream stops, still retried once). iOS SensorKit rejected: approved-research-only entitlement plus delayed data — no shippable live API.
+- Overlay rework — prompt above the oval in a painter-drawn chip (shared pure slot rect; widget backdrops banned by the video-path pins), oval `0.56×0.51` both flows, pitch rail tucked in, one bold 30px border band (filled even-odd, square outer / rounded inner, flush sides+top, bottom bar paints over it), angle bands rest blue → green on alignment, green capture gauge on the mark sheet, both cameras `medium→high`, scrims down to a whisper, zero blur/filter/blend paint on the capture path (grep-verified). Guided copy names the "glowing blue band".
+- Acceptance floor (`kLivenessAcceptBrightness = 70.0`, same calibrated value as the dim hint): dark photos never fill an enroll bucket (park until a bright confirm) and return marking inconclusive with a dim flash-assisted retry (never burns an attempt as a spoof). Readout token renamed `B<n>` → `Brightness: <n>`; marking sheet renders the same live line from per-still verdicts (new `lastLivenessScore` driver getter, host-owned notifier).
+- fix(account) — ID save no longer strands on rules-denied directory reads: the org-scoped uniqueness guard stays (exact roll + different Gmail refuses; cross-org same roll passes), but an unreadable directory saves fail-open since the write is Gmail-keyed and overwrites nothing.
+- Tester calls kept: auto-max brightness, both live sources, gradual glow, 30 lux trigger; no app-open lock (presence at Save + 4h HW biometric grant posture unchanged).
+
+Verify: full `flutter test` 1335 green; `flutter analyze` clean (1 pre-existing info in untouched `host_driver.dart`).
+
+## Dead-comment / test / doc consolidation (2026-10-03)
+
+Repo-wide audit (`lib/`, `test/`, all root + app docs), verified claim-by-claim against code. No behavior change anywhere — comment/prose/test-harness only.
+
+- fix(comments) — `debug_log_screen` 200ms/≤5 → 500ms/≤2 (`ProxDurations.logFlush`); `student_driver` burst comment serial → concurrent (`Future.wait`); `_lingerRelay20sAfter` → `_lingerRelay10sAfter` (body was already 10s); `ble_radio` peerW note (rides POST /prove, not unused); `tls.dart` per-window → per-hosting; `tokens.dart` dangling `cardPaddingNarrow` → `ProxSpacing.md`, Space Grotesk fragment deleted; `file_saver_web` restatement trimmed; `force_update`/`tokens` usage examples converted to ```dart samples; `liveness_gate_native` calibration pointer → canonical TODO in `liveness_gate.dart`.
+- chore(tests) — new `test/capture_test_helpers.dart` (`NativeFeed`, `previewStackFinder`, `codeOf`) replacing 3 copy-pasted copies in `capture_preview_fidelity`/`edge_to_edge_capture`/`face_oval_landing`; 6 hardcoded `statusLine` literals → `enrollCapturePrompt`; deleted the duplicate `isExportDirWritable` pin in `export_location_test` (kept in the widget file); one `testWidgets`→`test` conversion kept (`proximity_colors` pure pin). Reverted the other two (`app_theme`): `testWidgets` is load-bearing there — the theme getters touch google_fonts, which needs a binding.
+- docs(drift) — Tl 0.85→0.70 everywhere current-claimed (README ×8, DESIGN §4/§11/§13.3, DEPLOYMENT ×2, SECURITY §9 floor event; dated verification/calibration logs left intact); air 18B→19B; linger 20s→10s (dated 2026-09 observation annotated, not rewritten); BleLog 500-entry → 50k ring/500-row/500ms; log tags 7→13; `DUPLICATE_FLAGGED` → `FLAGGED` + Duplicate card; originate TTL 3 / accepted ≤2 hops; UUID_S marked retired (Option A), GATT fallback marked never-built; rate limits +10/10s per ID; student "announces" → signs + POSTs (listen-only); rescan-cooldown paragraph added (README + DESIGN §3.2); suite counts → INTEGRATION_LOG tail (DESIGN) with fresh numbers in README; SCREEN_MAP + UI_REDESIGN route tables corrected (records/* stay, in-tab phases not mark/* routes, live sections not sub-routes, no prof/sessions named routes, Account menu-root, single oval + beacon, Absent badge, ID write path exists); ARCHITECTURE screens list + visual-identity legacy note; EXPLAINER/deck counts refreshed; README precedence order declared (DESIGN > routes.dart > tokens.dart).
+- Deliberately kept (audited, not dead): TODO(sec-face) migrations, raw-score prove path, `FakeStillCapturer`/`FaceCheckView` compat, `face/capture` constant, EXIF test helpers, generated markers, revocation mantra, Cupertino/PROX_MODE notes, per-harness duplicate pins (D1/D2/D5–D8/D10 — different paths, shared copy), source-string fidelity pins (12–14 — anti-squish invariants), trivial policy pins (recover/ordinal/secure-store).
+
+Verify: `dart analyze` clean on all touched files (1 pre-existing info in untouched `host_driver.dart`); full `flutter test` green — protocol 225 · transport 73 · ble 39 · storage 20 · app 1334.
+
+## Atomic enrollment save (2026-10-03)
+
+Field bug: the server claim filed (face stamp = now) but the device save was cancelled at the biometric prompt — every retry then hit the 30-day server face cooldown for a rescan that never completed (`face rescan refused (server cooldown until …)` loop). The save was not atomic: the slot was consumed by the claim alone.
+
+- fix(enroll) `upload` — presence confirms BEFORE the claim (a cancel writes nothing anywhere, retry stays free; was: claim first, prompt at the local persist).
+- fix(enroll) — local-persist failure AFTER the claim writes the pre-claim server face stamp back over the same binding (best-effort same-device claim, logged, never throws; first binds file 0 so need no revert).
+- fix(enroll) — orphan healing: a same install+key retry whose server stamp runs ahead of local completes the pending save instead of refusing. Narrow by construction (same installId AND same pkHex, local strictly behind, stale-pipeline exemption unchanged): fresh key ceremonies stay gated, clear-data reinstalls (new installId) stay blocked, completed saves (local ≥ server) stay blocked.
+- Pinned by `test/enroll_atomic_save_test.dart` (4/4): cancel consumes no slot + retry stamps both; store failure reverts the server stamp + retry converges; orphan completes; fresh-key-after-orphan refused. Proven against the old order (cancel test fails pre-fix on the stamp assertion). Existing `clear_data_face_exploit` + `face_rescan_cooldown` + `enrollment_lifecycle` + `setup_claim_denial` suites green (45/45 with the new file).
+
+Note for the stranded tester device: the next Save on the fixed build completes the orphaned rescan (same install+key) — no waiting until the stamped date, no manual Firestore edit needed.

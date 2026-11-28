@@ -10,9 +10,11 @@ import 'package:proximity_app/core/ble_radio.dart';
 import 'package:proximity_app/core/cloud_sync.dart';
 import 'package:proximity_app/core/device_store.dart';
 import 'package:proximity_app/core/enrollment.dart';
+import 'package:proximity_app/core/security/user_presence.dart';
 import 'package:proximity_app/core/host_driver.dart';
 import 'package:proximity_app/core/security/integrity.dart';
 import 'package:proximity_app/features/setup/enroll_capture.dart';
+import 'package:proximity_app/features/setup/flash_assist.dart';
 import 'package:proximity_app/widgets/capture_overlay.dart';
 import 'package:proximity_app/features/face_identity/device_key.dart';
 import 'package:proximity_app/features/face_identity/face_verifier.dart';
@@ -33,6 +35,10 @@ import 'package:proximity_transport/transport.dart';
 
 ProviderScope testScope(
     {String email = 'student@example.com',
+    // Signed-out harness: no session on the stream or sync getter — the
+    // cold-start-after-update shape where Firebase has not restored yet.
+    // The shell must park without pushing any flow until arrival.
+    bool signedOut = false,
     LinkedIdentity? linked,
     InMemoryDeviceStore? store,
     int? discoveryPort,
@@ -47,8 +53,10 @@ ProviderScope testScope(
     // unenrolled routing, so join-gate contracts pump StudentHomeScreen
     // directly instead of the full shell.
     Widget? home}) {
-  final auth = FakeAuthService(
-      SignedAccount(email: email, displayName: 'Test User', uid: 'test-uid'));
+  final auth = signedOut
+      ? FakeAuthService()
+      : FakeAuthService(
+          SignedAccount(email: email, displayName: 'Test User', uid: 'test-uid'));
   final deviceStore = store ?? InMemoryDeviceStore();
   // Landing bypass: widget tests target home screens directly unless they
   // exercise the landing itself. Students with a linked identity default
@@ -74,6 +82,10 @@ ProviderScope testScope(
           .overrideWithValue(FakeEnrollSessionCamera()),
       poseGateProvider.overrideWithValue(FakePoseGate()),
       enrollSessionLivenessProvider.overrideWithValue(FakeLivenessGate()),
+      // Brightness seam (same rule as the other session harnesses): the
+      // real channel's timeout timers never settle under FakeAsync.
+      enrollScreenBrightnessProvider
+          .overrideWithValue(FakeScreenBrightnessControl()),
       hostDriverProvider.overrideWithValue(hostDriver ?? FakeHostDriver()),
       studentDriverProvider.overrideWithValue(
           studentDriver ?? FakeStudentDriver(windowOpenProbe: probeOpen)),
@@ -94,6 +106,7 @@ ProviderScope testScope(
             store: ref.watch(deviceStoreProvider),
             verifier: FakeFaceVerifier(),
             deviceKey: FakeDeviceKey(),
+            presenceGate: FakePresenceGate(),
             // enrollFace measures liveness: scripted pass (liveness
             // itself is pinned in enroll_liveness_gate_test.dart).
             livenessGate: FakeLivenessGate(),
@@ -256,8 +269,11 @@ class _NullStillCapturer implements StillCapturer {
           required bool autoFire,
           String? prompt,
           Future<bool> Function(List<String> paths)? accept,
+          Future<bool> Function(String path)? acceptStill,
           Duration acceptWindow = const Duration(seconds: 10),
-          Duration acceptGap = const Duration(seconds: 1)}) async =>
+          Duration acceptGap = const Duration(seconds: 1),
+          bool assist = false,
+          ValueNotifier<String>? liveReadout}) async =>
       null;
 }
 

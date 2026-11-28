@@ -89,9 +89,27 @@ class BrowseClassesView extends StatefulWidget {
   /// Absent/'' renders exactly as before.
   final Map<String, String> profVerifyByHost;
 
-  /// Live round numbers by `host:port` (gated /window unicast). Absent/0
-  /// hides the under-disc ordinal (see BrowseTile.classNo).
+  /// Cumulative class numbers by `host:port` (gated /window unicast —
+  /// prior sessions + in-visit round, the same N the prof roster header
+  /// shows). Absent/0 hides the under-disc ordinal (see BrowseTile.classNo).
   final Map<String, int> windowNoByHost;
+
+  /// In-visit round numbers by `host:port` (same unicast, raw round —
+  /// see BrowseTile.roundNo). Absent/0 hides the `Round N` line.
+  final Map<String, int> roundNoByHost;
+
+  /// Marked window display codes by `host:port` (this device's own marks —
+  /// see the mark-page card rule). A tile whose current display equals its
+  /// entry renders the `Marked` pill (same round already done); idle tiles
+  /// (unknown display) and next rounds never match.
+  final Map<String, String> markedDisplayByHost;
+
+  /// Marked rounds by `host:port` (same-round backup for hint-only
+  /// listings, which carry no display code — see [tileMarkedForRound]).
+  /// Entries are `'$classNo:$roundNo'` (visit number + in-visit round):
+  /// stable within a visit, distinct across visits, so a new visit never
+  /// matches stale marks. Cleared with the host entries when hosting ends.
+  final Map<String, Set<String>> markedRoundsByHost;
 
   const BrowseClassesView({
     super.key,
@@ -113,6 +131,9 @@ class BrowseClassesView extends StatefulWidget {
     this.profPhotoByHost = const {},
     this.profVerifyByHost = const {},
     this.windowNoByHost = const {},
+    this.roundNoByHost = const {},
+    this.markedDisplayByHost = const {},
+    this.markedRoundsByHost = const {},
   });
 
   @override
@@ -120,43 +141,14 @@ class BrowseClassesView extends StatefulWidget {
 }
 
 class _BrowseClassesViewState extends State<BrowseClassesView> {
-  // Radar-sweep ambient loop (presentation only — not a behavior timing):
-  // 2400ms revolution advanced on a 50ms tick, timer-driven so widget
-  // tests still settle (same pattern as the entry hero). Static under
-  // reduce-motion.
-  static const _radarPeriod = Duration(milliseconds: 2400);
-  static const _radarTick = Duration(milliseconds: 50);
-  Timer? _radar;
-  var _sweep = 0.0;
   var _blockedDismissed = false;
   var _errorDismissed = false;
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    if (_radar != null || ProxMotion.reduced(context)) return;
-    _radar = Timer.periodic(_radarTick, (_) {
-      if (!mounted) return;
-      setState(() {
-        _sweep += 2 *
-            3.141592653589793 *
-            _radarTick.inMilliseconds /
-            _radarPeriod.inMilliseconds;
-      });
-    });
-  }
 
   @override
   void didUpdateWidget(BrowseClassesView old) {
     super.didUpdateWidget(old);
     // A fresh join error re-shows its banner after a dismiss.
     if (old.joinError != widget.joinError) _errorDismissed = false;
-  }
-
-  @override
-  void dispose() {
-    _radar?.cancel();
-    super.dispose();
   }
 
   /// Shared sheet content for the fallback button below (single instance).
@@ -314,28 +306,43 @@ class _BrowseClassesViewState extends State<BrowseClassesView> {
             )),
           ],
           if (widget.live.isEmpty)
-            _slim(BrowseEmptyState(
-              // Reduce-motion: no sweep head — the static rings + soft halo
-              // carry "scanning" without motion (§9 ambient-animation rule).
-              sweepAngle: ProxMotion.reduced(context) ? null : _sweep,
-            ))
+            _slim(const _EmptyRadar())
           else
             for (var i = 0; i < widget.live.length; i++)
               _slim(Padding(
                 padding: const EdgeInsets.only(top: ProxSpacing.sm),
-                child: BrowseTile(
-                  live: widget.live[i],
-                  profEmail:
-                      widget.profEmailByHost[widget.live[i].last.key] ?? '',
-                  profPhotoUrl: gatedPhotoFor(widget.profPhotoByHost,
-                      widget.live[i].last.key),
-                  verifyLabel: widget.profVerifyByHost[
-                          widget.live[i].last.key] ??
-                      '',
-                  classNo: widget.windowNoByHost[
-                          widget.live[i].last.key] ??
-                      0,
-                  onTap: () => widget.onTapLive(widget.live[i]),
+                child: RepaintBoundary(
+                  child: BrowseTile(
+                    key: ValueKey('browse-${widget.live[i].last.key}'),
+                    live: widget.live[i],
+                    profEmail:
+                        widget.profEmailByHost[widget.live[i].last.key] ?? '',
+                    profPhotoUrl: gatedPhotoFor(widget.profPhotoByHost,
+                        widget.live[i].last.key),
+                    verifyLabel: widget.profVerifyByHost[
+                            widget.live[i].last.key] ??
+                        '',
+                    classNo: widget.windowNoByHost[
+                            widget.live[i].last.key] ??
+                        0,
+                    roundNo: widget.roundNoByHost[
+                            widget.live[i].last.key] ??
+                        0,
+                    alreadyMarked: tileMarkedForRound(
+                      markedDisplay: widget.markedDisplayByHost[
+                          widget.live[i].last.key],
+                      markedRounds: widget.markedRoundsByHost[
+                          widget.live[i].last.key],
+                      display: widget.live[i].last.display,
+                      classNo: widget.windowNoByHost[
+                              widget.live[i].last.key] ??
+                          0,
+                      roundNo: widget.roundNoByHost[
+                              widget.live[i].last.key] ??
+                          0,
+                    ),
+                    onTap: () => widget.onTapLive(widget.live[i]),
+                  ),
                 ),
               )),
           _slim(Padding(
@@ -370,6 +377,54 @@ class _BrowseClassesViewState extends State<BrowseClassesView> {
           child: child,
         ),
       );
+}
+
+/// Empty-state radar: owns its own 50ms sweep timer so the parent
+/// browse list never rebuilds (the old whole-list setState at 20fps was
+/// the 84-frame skip signature; the 200ms timer after it visibly stepped
+/// at 5fps). 20fps on this isolated RepaintBoundary subtree reads smooth
+/// for a 2.4s/rev sweep at negligible cost; static under reduce-motion.
+/// Only mounted when the list is empty.
+class _EmptyRadar extends StatefulWidget {
+  const _EmptyRadar();
+
+  @override
+  State<_EmptyRadar> createState() => _EmptyRadarState();
+}
+
+class _EmptyRadarState extends State<_EmptyRadar> {
+  static const _period = Duration(milliseconds: 2400);
+  static const _tick = Duration(milliseconds: 50);
+  Timer? _t;
+  var _sweep = 0.0;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_t != null || ProxMotion.reduced(context)) return;
+    _t = Timer.periodic(_tick, (_) {
+      if (!mounted) return;
+      setState(() {
+        _sweep +=
+            2 * 3.141592653589793 * _tick.inMilliseconds / _period.inMilliseconds;
+      });
+    });
+  }
+
+  @override
+  void dispose() {
+    _t?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return RepaintBoundary(
+      child: BrowseEmptyState(
+        sweepAngle: ProxMotion.reduced(context) ? null : _sweep,
+      ),
+    );
+  }
 }
 
 /// Joining-as avatar for the browse top-left (visual only): the

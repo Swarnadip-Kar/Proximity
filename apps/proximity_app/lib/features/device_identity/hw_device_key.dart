@@ -12,11 +12,25 @@
 //   brick TEE-only phones; `trustedEnvironment` accepts StrongBox→TEE /
 //   Secure Enclave and anything lower throws `HwKeyUnsupportedError` →
 //   `Software-no-enroll`, never a silent software key), userAuth
-//   `UserAuthPolicy.timeBound(4h)` (= [kHwDeviceKeyAuthValidity]: one
-//   strong-biometric per school block; per-use would prompt every 10s
-//   rotation and strand marking),
+//   `UserAuthPolicy.none` (fleet-wide, uniform — NOT a per-device
+//   fallback: HW-bound + attested + challenge-bound, use-time ungated;
+//   presence is covered by the face check per marking and the explicit
+//   Save-time presence via [UserPresenceGate]),
 //   attestationChallenge = the enrollment challenge
 //   (`SHA256(emailLower || installId || pkS32)` via [enrollmentChallenge]).
+// - Fleet posture (why ungated): auth-binding's marginal value HERE is
+//   small — lent-phone proxy, theft, and clones already die at the
+//   per-marking face check + one-device claim + non-migrating Keystore —
+//   while any auth-bound keygen strands genuine students on the Keystore2
+//   LSKF UNINITIALIZED failure class (Xiaomi/Samsung Android 12+: lock +
+//   biometrics set, yet EVERY auth-bound variant fails and the identical-
+//   challenge no-auth probe succeeds; no app-side policy tweak fixes it —
+//   see docs/hw-device-key-auth-policy-research.md), forces re-enrollment
+//   on every new fingerprint, and prompts per window. Unlike Okta-style
+//   systems we have live face verification, so their must-keep-auth-
+//   binding constraint does not transfer. Requirements: (i) no student
+//   may be stranded by OS LSKF state; (ii) changing biometrics must NEVER
+//   force re-enrollment.
 // - pkD wire form: HW 64B P-256 x||y (JWK x/y 32B each via
 //   `HwDeviceKey.pkDFromXY`) vs Software 32B Ed25519 — callers treat pkD as
 //   opaque variable-length (hexEncode + hash fingerprint only, never a
@@ -79,10 +93,6 @@ const String kHwDeviceKeyAlias = 'prox.deviceKey.v1';
 /// is worse than an old DEK.
 const String kHwSealDekVersion = 'v1';
 
-/// Lecture-block biometric validity (one strong-biometric per school block;
-/// per-use would prompt every 10s rotation and strand marking).
-const Duration kHwDeviceKeyAuthValidity = Duration(hours: 4);
-
 /// Production backend surface (mirrors `AttestedSecureKeys` 1:1 so the
 /// adapter stays mechanical). Protocol types only — no plugin import
 /// here, no drift when the plugin revs.
@@ -126,13 +136,16 @@ class HwKeyHandle {
   /// [AttestedSecureKeysBackend]), else none).
   final AttestationLevel level;
 
-  /// Whether the OS gates use behind biometrics.
+  /// Whether the OS gates use behind biometrics. Live per key from the
+  /// plugin — the Dart layer never branches on it (see the mixed-fleet
+  /// test). Defaults to the fleet posture (ungated since the
+  /// UserAuthPolicy.none switch); pre-update auth-bound keys report true.
   final bool gatedByUserAuth;
 
   const HwKeyHandle({
     required this.pkDRaw,
     required this.level,
-    this.gatedByUserAuth = true,
+    this.gatedByUserAuth = false,
   });
 }
 
@@ -222,8 +235,7 @@ class AttestedSecureKeysBackend implements HwKeyBackend {
       key = await keys.generateKey(
         alias: alias,
         minSecurityLevel: KeySecurityLevel.trustedEnvironment,
-        userAuth:
-            const UserAuthPolicy.timeBound(kHwDeviceKeyAuthValidity),
+        userAuth: UserAuthPolicy.none,
         attestationChallenge: attestationChallenge,
       );
     } on HwKeyUnsupportedError catch (e) {
@@ -264,8 +276,11 @@ class AttestedSecureKeysBackend implements HwKeyBackend {
     required String alias,
     required Uint8List payload,
   }) async {
-    // Biometric-gated keys throw UserNotAuthenticatedError here when the
-    // 4h grant lapsed — propagates so the UI re-prompts (never swallowed).
+    // New ungated keys sign directly (no prompt); pre-update auth-bound
+    // keys still throw UserNotAuthenticatedError here when their grant
+    // lapsed — propagates so the UI re-prompts (never swallowed). The
+    // plugin reads gating live per key, so one path serves the mixed
+    // fleet until old keys re-enroll.
     final sig = await keys.sign(alias: alias, payload: payload);
     return Uint8List.fromList(sig.bytes);
   }
@@ -362,8 +377,9 @@ class AttestedSecureKeysBackend implements HwKeyBackend {
 ///
 /// The 32B DEK lives ONLY here (never in Firestore, never in the sealed
 /// blob): Android Keystore-backed AES-GCM storage / iOS Keychain
-/// this-device-only, with NO per-use biometric prompt (use is already gated
-/// by the 4h HW-key grant + the face check; a per-read prompt would strand
+/// this-device-only, with NO per-use biometric prompt (the HW key itself
+/// is use-time ungated fleet-wide — signing authority is HW custody +
+/// the face check per marking; a per-read prompt would strand
 /// every 10s prove rotation). A backup-restore clone loses the DEK
 /// (Keystore/Keychain keys never migrate) so unseal fails closed.
 abstract class HwSealStore {
@@ -381,13 +397,22 @@ abstract class HwSealStore {
 
 /// Production [HwSealStore] over `flutter_secure_storage` (already a direct
 /// app dep; prompt-free hardened options — NOT the biometric-gated
-/// `SecureStoreOptions.storage`, which would prompt on every prove).
+/// `SecureStoreOptions.aOpts`, which would prompt on every prove).
 ///
 /// Android `storageNamespace: 'prox_seal'` isolates this instance from the
 /// enrollment store (`SecureStoreOptions.aOpts`, namespace `'prox_enroll'`,
 /// AES-wrap key cipher vs plain `AndroidOptions` RSA wrap here). Sharing the
 /// default namespace flips algorithm markers and triggers migrate/reset
 /// wipes of the OTHER store's data — the namespaces must stay distinct.
+/// `migrateOnAlgorithmChange: false`: namespace-per-config is the
+/// migration strategy (a config change ships a new namespace); the plugin
+/// backup-migration path crashes on fresh namespaces
+/// (`IllegalStateException: Cipher not initialized`, observed in field
+/// logcat) and wipes the key anyway — off goes straight to clean reinit.
+/// `resetOnError: false`: the plugin's init AND op paths delete data on
+/// any cipher error when enabled — a DEK wipe here re-enrolls every user
+/// on the device, so failures surface as errors (mapped to re-enroll
+/// copy upstream) instead of silent wipes.
 class FlutterSealStore implements HwSealStore {
   final FlutterSecureStorage storage;
 
@@ -395,6 +420,8 @@ class FlutterSealStore implements HwSealStore {
       [this.storage = const FlutterSecureStorage(
         aOptions: AndroidOptions(
           storageNamespace: 'prox_seal',
+          migrateOnAlgorithmChange: false,
+          resetOnError: false,
           migrateWithBackup: true,
         ),
         iOptions: IOSOptions(
@@ -472,6 +499,58 @@ bool _isKeyInvalidated(Object e) =>
 /// else untouched (notably user-auth cancellations).
 StateError _restoreDetected([String detail = '']) => StateError(
     'restore detected — re-enroll${detail.isEmpty ? '' : ' ($detail)'}');
+
+/// PII-free unseal failure classifier for field diagnosis (shapes and
+/// presence only — never key material, DEK bytes, or envelope content).
+/// One 'restore detected — re-enroll' collapses six distinct local
+/// failures; callers log the returned code alongside it so the next field
+/// log names the stage instead of guessing 'clone?':
+/// - `no-hw-key`: the HW key is gone (rotation, invalidation, wipe).
+/// - `no-dek`: the seal DEK is unreadable (namespace wipe, failed write).
+/// - `bad-envelope-shape` / `bad-envelope-magic`: corrupt doc.
+/// - `legacy-pxk1-seal`: pre-HW software envelope in a HW doc (re-enroll
+///   after the security upgrade, not a clone).
+/// - `incomplete-aad-inputs`: an AAD input is missing (notably the
+///   install identity — an identity fork, not a clone).
+/// - `pkd-rotated`: the live DKey no longer matches the enrolled one
+///   (re-bind without re-enroll — re-enroll, not a clone).
+/// - `tag-mismatch`: complete inputs but the GCM tag fails — a genuine
+///   backup-restore clone, a pre-M7 empty-AAD seal, or corruption.
+/// Fail-closed either way: the code only names the refusal, never opens.
+String classifyUnsealFailure({
+  required Uint8List sealed,
+  required bool hwKeyPresent,
+  required bool dekPresent,
+  required bool aadInputsComplete,
+  required bool pkDMatchesStored,
+}) {
+  if (!hwKeyPresent) return 'no-hw-key';
+  if (!dekPresent) return 'no-dek';
+  if (sealed.length < kHwSealMagic.length) return 'bad-envelope-shape';
+  var hwMagic = true;
+  for (var i = 0; i < kHwSealMagic.length; i++) {
+    if (sealed[i] != kHwSealMagic[i]) {
+      hwMagic = false;
+      break;
+    }
+  }
+  if (!hwMagic) {
+    var legacyMagic = sealed.length >= kSealedKeyMagic.length;
+    if (legacyMagic) {
+      for (var i = 0; i < kSealedKeyMagic.length; i++) {
+        if (sealed[i] != kSealedKeyMagic[i]) {
+          legacyMagic = false;
+          break;
+        }
+      }
+    }
+    return legacyMagic ? 'legacy-pxk1-seal' : 'bad-envelope-magic';
+  }
+  if (sealed.length != kHwSealEnvelopeBytes) return 'bad-envelope-shape';
+  if (!aadInputsComplete) return 'incomplete-aad-inputs';
+  if (!pkDMatchesStored) return 'pkd-rotated';
+  return 'tag-mismatch';
+}
 
 /// HW-bound `DeviceKey` (P-256, non-exportable, ES256).
 ///
@@ -657,7 +736,10 @@ class HwDeviceKey implements DeviceKey {
     requireMobileFace();
     final challenge = enrollmentChallenge(
         email: email, installId: installId, pkS: pkS);
-    final handle = await _backend.generateKey(
+    try {
+      await _backend.deleteKey(alias: alias);
+    } catch (_) {}
+    var handle = await _backend.generateKey(
         alias: alias, attestationChallenge: challenge);
     if (handle.level == AttestationLevel.none) {
       throw StateError(
@@ -667,8 +749,20 @@ class HwDeviceKey implements DeviceKey {
     try {
       att = await _backend.attest(alias: alias, serverNonce: challenge);
     } catch (e) {
-      throw StateError(
-          'attestation failed — re-enroll on a device with secure hardware (${e.runtimeType}).');
+      if (_isKeyInvalidated(e)) {
+        try {
+          await _backend.deleteKey(alias: alias);
+          handle = await _backend.generateKey(
+              alias: alias, attestationChallenge: challenge);
+          att = await _backend.attest(alias: alias, serverNonce: challenge);
+        } catch (_) {
+          throw StateError(
+              'attestation failed — re-enroll on a device with secure hardware ($e).');
+        }
+      } else {
+        throw StateError(
+            'attestation failed — re-enroll on a device with secure hardware ($e).');
+      }
     }
     late final List<Uint8List> chain;
     if (!att.isApple) {
@@ -778,9 +872,12 @@ class HwDeviceKey implements DeviceKey {
       throw StateError(
           'Software-no-enroll: device key is not hardware-backed.');
     }
-    // Biometric/credential-set invalidation destroys the HW key
-    // (deliberate OS behavior): surface it as restore-detected re-enroll,
-    // never a raw plugin error. Auth cancellations propagate for re-prompt.
+    // Pre-update auth-bound keys die on biometric/credential-set change
+    // (deliberate OS behavior for auth-bound keys): surface it as
+    // restore-detected re-enroll, never a raw plugin error. New ungated
+    // keys are unaffected by biometric changes (requirement: changing
+    // biometrics must NEVER force re-enrollment). Auth cancellations from
+    // old keys propagate for re-prompt.
     late final Uint8List sig;
     try {
       sig = await _backend.sign(alias: alias, payload: data);
@@ -857,6 +954,18 @@ class HwDeviceKey implements DeviceKey {
     }
     if (dek == null) throw StateError('restore detected — re-enroll');
     return unsealWithDek(dek32: dek, sealed: sealed);
+  }
+
+  /// Diagnostics-only: whether the seal DEK is readable right now (input
+  /// to [classifyUnsealFailure] — never key material). False on a missing
+  /// entry AND on a read failure (both fail unseal identically, and both
+  /// mean re-enroll, never a fallback).
+  Future<bool> sealDekPresent() async {
+    try {
+      return await _sealStore.readDek(alias: alias) != null;
+    } catch (_) {
+      return false;
+    }
   }
 
   /// AAD-bound seal (M7, preferred): wraps [seed32] with AAD binding

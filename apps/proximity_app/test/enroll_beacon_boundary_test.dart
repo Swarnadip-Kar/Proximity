@@ -9,7 +9,7 @@
 // double-apply, no wrapper of any kind, overlay + toast layering, and the
 // researched layering decision (chrome stays overlay — the single-oval
 // overlay paints inside the preview Stack, the prompt rides the overlay
-// below the oval, buttons sit in the bottom bar, never inline above the
+// above the oval, buttons sit in the bottom bar, never inline above the
 // feed, never extra copy inside the Stack). Single-oval tests pin the
 // guide rect + comet geometry and the reduce-motion minimal tail.
 // Clock: the beacon timer is periodic — drive live sessions with bounded
@@ -22,11 +22,13 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:proximity_app/core/auth.dart';
 import 'package:proximity_app/core/device_store.dart';
 import 'package:proximity_app/core/enrollment.dart';
+import 'package:proximity_app/core/security/user_presence.dart';
 import 'package:proximity_app/core/security/integrity.dart';
 import 'package:proximity_app/design/app_theme.dart';
 import 'package:proximity_app/features/setup/enroll_capture.dart';
 import 'package:proximity_app/features/setup/enroll_flow.dart';
 import 'package:proximity_app/features/setup/enroll_widgets.dart';
+import 'package:proximity_app/features/setup/flash_assist.dart';
 import 'package:proximity_app/routes.dart';
 import 'package:proximity_app/features/face_identity/device_key.dart';
 import 'package:proximity_app/features/face_identity/face_verifier.dart';
@@ -52,6 +54,7 @@ Future<EnrollmentController> _keyReady({FaceVerifier? verifier}) async {
     store: InMemoryDeviceStore(),
     verifier: verifier ?? FakeFaceVerifier(),
     deviceKey: FakeDeviceKey(),
+    presenceGate: FakePresenceGate(),
     // enrollFace measures liveness: scripted pass (liveness itself is
     // pinned in enroll_liveness_gate_test.dart).
     livenessGate: FakeLivenessGate(),
@@ -68,6 +71,10 @@ Widget _captureHarness({required EnrollmentController ctl}) =>
         enrollSessionCameraProvider
             .overrideWithValue(FakeEnrollSessionCamera()),
         poseGateProvider.overrideWithValue(FakePoseGate()),
+        // Brightness seam (same rule as the other session harnesses): the
+        // real channel's timeout timers never settle under FakeAsync.
+        enrollScreenBrightnessProvider
+            .overrideWithValue(FakeScreenBrightnessControl()),
         // Session vitality pre-check: scripted pass (scoring itself is
         // pinned in enroll_guided_test + enroll_liveness_gate_test).
         enrollSessionLivenessProvider.overrideWithValue(FakeLivenessGate()),
@@ -153,13 +160,13 @@ void main() {
       await _openSession(t);
       final scaffold =
           t.element(find.byType(Scaffold).last).widget as Scaffold;
-      // Edge-to-edge (2026-09-10 `## Edge-to-edge capture`, supersedes the
-      // old body-below-AppBar pin): keyboard-aware, body fullscreen behind
-      // the status bar + transparent overlay app bar; chrome avoids the
-      // notch via SafeArea overlays while the video paints under it.
-      expect(scaffold.resizeToAvoidBottomInset ?? true, isTrue);
+      // Keyboard-proof body (supersedes the keyboard-aware layout): entry
+      // unfocuses (no editable text lives on this screen) and the Scaffold
+      // ignores bottom insets, so a lingering keyboard can never squish
+      // the preview — the feed never paints under chrome either way.
+      expect(scaffold.resizeToAvoidBottomInset, isFalse);
       expect(scaffold.extendBody, isTrue);
-      expect(scaffold.extendBodyBehindAppBar, isTrue);
+      expect(scaffold.extendBodyBehindAppBar, isFalse);
       // Same AppBar height (default toolbar, no custom preferredSize).
       final appBar =
           t.element(find.byType(AppBar).last).widget as AppBar;
@@ -206,9 +213,10 @@ void main() {
       final ctl = await _keyReady();
       await t.pumpWidget(_captureHarness(ctl: ctl));
       await _openSession(t);
-      // Single static prompt (overlay-owned) + the single-oval overlay
-      // exactly (no dots, no per-angle labels — override 2026-09-10).
-      expect(find.text(enrollCapturePrompt), findsOneWidget);
+      // Single guided prompt (overlay-owned, names the first walk
+      // target) + the single-oval overlay exactly (no dots, no per-angle
+      // labels — override 2026-09-10).
+      expect(find.text(enrollTargetPrompt('down')), findsOneWidget);
       expect(find.byType(CaptureOverlay), findsOneWidget);
       expect(find.byType(LinearProgressIndicator), findsOneWidget);
       // Cover-fit removed visible mid-flow buttons; area parity is a
@@ -263,7 +271,7 @@ void main() {
       // Overlay-owned prompt persists in the terminal state (the overlay
       // is always mounted over the preview); the bare frame self-sizes
       // through the bottom-bar change, so no size pin here.
-      expect(find.text(enrollCapturePrompt), findsOneWidget);
+      expect(find.text(enrollTargetPrompt('down')), findsOneWidget);
       expect(_previewStackFinder(), findsOneWidget);
       expect(t.takeException(), isNull);
       // Drain via cancel (disposes the session camera).
@@ -296,7 +304,7 @@ void main() {
               matching: find.byType(Positioned)),
           findsOneWidget);
       expect(_previewStackFinder(), findsOneWidget);
-      expect(find.text(enrollCapturePrompt), findsNothing);
+      expect(find.text(enrollTargetPrompt('down')), findsNothing);
       expect(t.takeException(), isNull);
       await t.tap(find.widgetWithText(TextButton, 'Cancel'));
       await _drain(t);
@@ -328,7 +336,7 @@ void main() {
       // Prompt is overlay chrome, never bottom-bar chrome mid-flow: a
       // Stack sits between the prompt text and the page Scaffold, and no
       // prompt copy lives in the Padding(16) bottom bar.
-      final promptEl = find.text(enrollCapturePrompt).evaluate().single;
+      final promptEl = find.text(enrollTargetPrompt('down')).evaluate().single;
       var stackBetween = false;
       promptEl.visitAncestorElements((a) {
         final w = a.widget;
@@ -341,7 +349,7 @@ void main() {
           find.descendant(
               of: find.byWidgetPredicate((w) =>
                   w is Padding && w.padding == const EdgeInsets.all(16)),
-              matching: find.text(enrollCapturePrompt)),
+              matching: find.text(enrollTargetPrompt('down'))),
           findsNothing);
       await t.tap(find.widgetWithText(TextButton, 'Cancel'));
       await _drain(t);
@@ -365,7 +373,7 @@ void main() {
         final w = e.widget as Text;
         texts.add(w.data ?? w.textSpan?.toPlainText() ?? '');
       }
-      expect(texts, [enrollCapturePrompt]);
+      expect(texts, [enrollTargetPrompt('down')]);
       expect(t.takeException(), isNull);
       await t.tap(find.widgetWithText(TextButton, 'Cancel'));
       await _drain(t);

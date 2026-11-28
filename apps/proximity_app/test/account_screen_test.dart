@@ -13,6 +13,7 @@ import 'package:proximity_app/core/ble_radio.dart';
 import 'package:proximity_app/core/cloud_sync.dart';
 import 'package:proximity_app/core/device_store.dart';
 import 'package:proximity_app/core/enrollment.dart';
+import 'package:proximity_app/core/security/user_presence.dart';
 import 'package:proximity_app/core/host_driver.dart';
 import 'package:proximity_app/core/student_driver.dart';
 import 'package:proximity_app/design/app_theme.dart';
@@ -23,8 +24,10 @@ import 'package:proximity_app/features/account/account_screen.dart';
 import 'package:proximity_app/features/account/face_id_screen.dart';
 import 'package:proximity_app/features/face_identity/device_key.dart';
 import 'package:proximity_app/features/face_identity/face_verifier.dart';
+import 'package:proximity_app/core/sync/device_hardware_id.dart';
 import 'package:proximity_app/mode.dart';
 import 'package:proximity_app/screens/shells.dart';
+import 'package:proximity_app/screens/setup_flow_screen.dart';
 import 'package:proximity_app/screens/student_home.dart';
 import 'package:proximity_ble/ble.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -114,6 +117,7 @@ List<Override> _accountOverrides({
         store: ref.watch(deviceStoreProvider),
         verifier: FakeFaceVerifier(),
         deviceKey: FakeDeviceKey(),
+        presenceGate: FakePresenceGate(),
       ),
     ),
   ];
@@ -142,6 +146,14 @@ const _acct = SignedAccount(
 void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues({});
+    // Widget-test harness: the real hardware-id source awaits native
+    // channels whose timers never advance under FakeAsync (hangs the
+    // move-status gate). Stub to '' (no reclaim) unless a test overrides.
+    HardwareDeviceIds.source = () async => '';
+  });
+
+  tearDown(() {
+    HardwareDeviceIds.source = getStableHardwareDeviceId;
   });
 
   group('student account menu (compact root)', () {
@@ -272,6 +284,59 @@ void main() {
       expect(find.text('R9999'), findsNothing);
     });
 
+    testWidgets('same-phone reinstall shows reclaim, not move copy',
+        (t) async {
+      // Same phone, fresh install within the 30-day window: the gate
+      // reclaims (allowedMove + isReclaim) so the UI must say re-enroll,
+      // never the "30 days have passed" move sentence.
+      HardwareDeviceIds.source = () async => 'phone-1';
+      final store = InMemoryDeviceStore();
+      await store.writeInstallId(_installId);
+      final movedAt = DateTime.now().toUtc().millisecondsSinceEpoch -
+          const Duration(days: 1).inMilliseconds;
+      final cloud = _boundCloud(
+        installId: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        pkHex: 'aa' * 32,
+        lastMoveAtMillis: movedAt,
+      );
+      cloud.devices[_email] = StudentDeviceDoc(
+        email: _email,
+        uid: 'test-uid',
+        pkHex: 'aa' * 32,
+        name: 'Test User',
+        roll: 'R1001',
+        modelVer: kFaceVerifierVer,
+        installId: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        platform: 'android',
+        org: 'example.com',
+        createdAtMillis: movedAt,
+        lastMoveAtMillis: movedAt,
+        lastSeenAtMillis: movedAt,
+        updatedAtMillis: movedAt,
+        pkDHex: 'ef' * 32,
+        attestationLevel: 'NONE',
+        deviceId: 'phone-1',
+      );
+      cloud.installs['bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'] = _email;
+      await t.pumpWidget(ProviderScope(
+        overrides: _accountOverrides(
+          store: store,
+          linked: null,
+          cloud: cloud,
+        ),
+        child: MaterialApp(
+            theme: proxLightTheme(), home: AccountDevicePage(acct: _acct)),
+      ));
+      await _drain(t);
+
+      expect(find.text('Same phone — re-enroll here'), findsOneWidget);
+      expect(find.text('Eligible to move here'), findsNothing);
+      expect(
+          find.textContaining('same phone that holds the enrollment',
+              findRichText: true),
+          findsOneWidget);
+    });
+
     testWidgets('face-id row pushes the isolated status page', (t) async {
       final store = await _enrolledStore();
       await _pumpAccount(t, const StudentAccountScreen(), extra: [
@@ -351,6 +416,52 @@ void main() {
       await _drain(t);
 
       expect(container.read(linkedIdentityProvider), isNull);
+    });
+
+    testWidgets('sign-out ends the session and exits to landing', (t) async {
+      // The reported breakage: tap leaves the account page unchanged
+      // (session alive and/or mode stuck). Pin the full contract.
+      final auth = FakeAuthService(const SignedAccount(
+          email: _email,
+          displayName: 'Test User',
+          uid: 'test-uid',
+          org: 'example.com'));
+      final store = await _enrolledStore();
+      final container = ProviderContainer(overrides: [
+        authServiceProvider.overrideWithValue(auth),
+        cloudSyncProvider.overrideWithValue(FakeCloudSync()),
+        deviceStoreProvider.overrideWithValue(store),
+        faceVerifierProvider.overrideWithValue(FakeFaceVerifier()),
+        deviceKeyProvider.overrideWithValue(FakeDeviceKey()),
+        enrollmentControllerProvider.overrideWith(
+          (ref) => EnrollmentController(
+            auth: ref.watch(authServiceProvider),
+            store: ref.watch(deviceStoreProvider),
+            verifier: FakeFaceVerifier(),
+            deviceKey: FakeDeviceKey(),
+            presenceGate: FakePresenceGate(),
+          ),
+        ),
+      ]);
+      addTearDown(container.dispose);
+      container.read(appModeProvider.notifier).state = AppMode.student;
+      await t.pumpWidget(UncontrolledProviderScope(
+        container: container,
+        child:
+            MaterialApp(theme: proxLightTheme(), home: const StudentAccountScreen()),
+      ));
+      await _drain(t);
+
+      await t.ensureVisible(find.byKey(const Key('account-sign-out')));
+      await _drain(t);
+      await t.tap(find.byKey(const Key('account-sign-out')));
+      await _drain(t);
+
+      expect(auth.current, isNull, reason: 'session must end');
+      expect(container.read(linkedIdentityProvider), isNull);
+      expect(container.read(appModeProvider), AppMode.unset,
+          reason: 'mode must exit to landing');
+      expect(t.takeException(), isNull);
     });
 
     testWidgets('records-only device sees the records note, no native rows',
@@ -544,12 +655,12 @@ void main() {
   });
 
   group('shell tabs', () {
-    testWidgets('Account tabs host the menu roots', (t) async {
-      final store = await _enrolledStore();
-      await t.pumpWidget(ProviderScope(
-        overrides: [
-          ..._accountOverrides(
-              store: store, cloud: _boundCloud()),
+    List<Override> shellOverrides(
+            {InMemoryDeviceStore? store,
+            FakeCloudSync? cloud,
+            LinkedIdentity? linked = _linked}) =>
+        [
+          ..._accountOverrides(store: store, cloud: cloud, linked: linked),
           hostDriverProvider.overrideWithValue(FakeHostDriver()),
           studentDriverProvider
               .overrideWithValue(FakeStudentDriver(windowOpenProbe: false)),
@@ -557,7 +668,12 @@ void main() {
               .overrideWithValue(ProxBleEngine(radio: FakeBleRadio())),
           blePermissionProvider.overrideWithValue(() async => true),
           btPowerProvider.overrideWithValue(() async => BtState.on),
-        ],
+        ];
+
+    testWidgets('Account tabs host the menu roots', (t) async {
+      final store = await _enrolledStore();
+      await t.pumpWidget(ProviderScope(
+        overrides: shellOverrides(store: store, cloud: _boundCloud()),
         child: MaterialApp(theme: proxLightTheme(), home: const StudentShell()),
       ));
       for (var i = 0; i < 4; i++) {
@@ -576,5 +692,33 @@ void main() {
         await t.pump(const Duration(milliseconds: 500));
       }
     });
+
+    testWidgets('unreadable enrollment parks locked with no setup push',
+        (t) async {
+      // A store read failure must park on Accounts (locked, retry on
+      // tap) — never auto-push enrollment over possibly-existing data.
+      final store = _DismissingEnrollStore();
+      await store.writeInstallId(_installId);
+      await t.pumpWidget(ProviderScope(
+        overrides:
+            shellOverrides(store: store, cloud: _boundCloud(), linked: null),
+        child: MaterialApp(theme: proxLightTheme(), home: const StudentShell()),
+      ));
+      await _drain(t, 10);
+
+      expect(find.byType(SetupFlowScreen), findsNothing,
+          reason: 'a read failure must not push the enrollment flow');
+      expect(find.byType(StudentAccountScreen), findsOneWidget);
+      expect(t.takeException(), isNull);
+    });
   });
+}
+
+/// Enrollment store whose read fails: readEnrollment throws (unknown,
+/// never empty), so the shell must park locked — never read the failure
+/// as empty.
+class _DismissingEnrollStore extends InMemoryDeviceStore {
+  @override
+  Future<StoredEnrollment?> readEnrollment() async =>
+      throw StateError('Secure storage is temporarily unreadable — try again.');
 }

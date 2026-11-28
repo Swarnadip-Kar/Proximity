@@ -28,9 +28,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:proximity_app/core/auth.dart';
 import 'package:proximity_app/core/device_store.dart';
 import 'package:proximity_app/core/enrollment.dart';
+import 'package:proximity_app/core/security/user_presence.dart';
 import 'package:proximity_app/core/security/integrity.dart';
 import 'package:proximity_app/design/app_theme.dart';
-import 'package:proximity_app/design/tokens.dart';
 import 'package:proximity_app/features/face_identity/device_key.dart';
 import 'package:proximity_app/features/face_identity/face_verifier.dart';
 import 'package:proximity_app/features/face_identity/liveness_gate.dart';
@@ -54,6 +54,7 @@ Future<EnrollmentController> _keyReady() async {
     store: InMemoryDeviceStore(),
     verifier: FakeFaceVerifier(),
     deviceKey: FakeDeviceKey(),
+    presenceGate: FakePresenceGate(),
     // enrollFace measures liveness: scripted pass (same as the
     // enroll_guided suite). Without this the controller falls back to the
     // production HeuristicLivenessGate, which would score the fake still
@@ -143,13 +144,12 @@ void main() {
         (t) async {
       // Wide box (800x400) + portrait ratio (3:4): the frame self-sizes
       // through the loose Stack — ratio kept, zero treatment. The Stack
-      // sits 32 below the box top (preview rides low), so the
-      // height-constrained frame is 400-32 tall.
+      // starts at the box top (below-app-bar layout, no ride-low offset),
+      // so the height-constrained frame is the full 400 tall.
       const ratio = 3 / 4;
       final feed = await pumpBare(t, boxW: 800, boxH: 400, ratio: ratio);
       expect(feed.width / feed.height, moreOrLessEquals(ratio, epsilon: 0.01));
-      expect(
-          feed.height, moreOrLessEquals(400 - ProxSpacing.xxl, epsilon: 1));
+      expect(feed.height, moreOrLessEquals(400, epsilon: 1));
       await t.pumpWidget(const SizedBox());
     });
 
@@ -218,25 +218,29 @@ void main() {
           .where((l) => !l.trimLeft().startsWith('//'))
           .join('\n');
       final combined = codeOf(sections) + codeOf(screen);
-      // Bare CameraPreview, zero treatment: the retired LetterboxedPreview
-      // wrapper (and its outer AspectRatio) is gone with the FittedBox /
-      // BoxFit chains (cover cropped the face area; fill/contain/fit
-      // would stretch or re-crop it; the outer ratio box double-boxed
-      // against the plugin's own orientation-adjusted ratio).
+      // Full-bleed raw feed (user-directed edge-to-edge): the sensor frame
+      // COVERS the Stack via explicit cover math (OverflowBox centering
+      // inside a ClipRect — uniform scale, zero transforms, no color
+      // filter). No letterbox AspectRatio boxes anywhere.
       expect(combined.contains('LetterboxedPreview'), isFalse);
       expect(combined.contains('AspectRatio('), isFalse);
       expect(combined.contains('CameraPreview('), isTrue);
       expect(combined.contains('StackFit.loose'), isTrue);
+      expect(combined.contains('OverflowBox('), isTrue);
+      expect(combined.contains('ClipRect('), isTrue);
       expect(combined.contains('FittedBox('), isFalse);
-      for (final fit in [
-        'BoxFit.cover',
+      expect(combined.contains('BoxFit.cover'), isFalse);
+      expect(combined.contains('Transform('), isFalse);
+      for (final banned in [
         'BoxFit.fill',
         'BoxFit.contain',
         'BoxFit.fitWidth',
-        'BoxFit.fitHeight'
+        'BoxFit.fitHeight',
+        'ColorFiltered(',
+        'ColorFilter.',
       ]) {
-        expect(combined.contains(fit), isFalse,
-            reason: 'distortion transform in preview: $fit');
+        expect(combined.contains(banned), isFalse,
+            reason: 'distortion/filter transform in preview: $banned');
       }
     });
   });
@@ -261,7 +265,9 @@ void main() {
         '_frameBeat',
         '_sweepTick',
         '_sweepRevolution',
-        'classifyInto',
+        'EnrollCaptureOrder',
+        '_currentTarget',
+        '_advanceTarget',
         'readPose',
         'captureStill',
         'enrollFace',
@@ -324,7 +330,7 @@ void main() {
       expect(find.byType(EnrollCapturePreview), findsOneWidget);
       expect(find.byType(EnrollCaptureBottomBar), findsOneWidget);
       expect(find.byType(CaptureOverlay), findsOneWidget);
-      expect(find.text(enrollCapturePrompt), findsOneWidget);
+      expect(find.text(enrollTargetPrompt('down')), findsOneWidget);
       await t.tap(find.widgetWithText(TextButton, 'Cancel'));
       await _drain(t);
       expect(find.text('open-capture'), findsOneWidget);

@@ -527,6 +527,14 @@ Future<void> _shellBack(
   ));
 }
 
+/// Shell gate resolve outcome (student shell only): `enrolled` unlocks
+/// and advances, `unenrolled` parks locked and pushes ONE setup flow,
+/// `signedOut` parks locked WITHOUT pushing (account vanished after an
+/// enrolled session — e.g. sign-out), `unknown` aborts silently (stale
+/// generation, transient store failure, or account not known yet —
+/// never push, never park; listeners and locked-tab taps retry).
+enum _GateResolve { enrolled, unenrolled, signedOut, unknown }
+
 /// Student shell: Mark · Courses · Account (§3.1).
 class StudentShell extends ConsumerStatefulWidget {
   const StudentShell({super.key});
@@ -569,6 +577,32 @@ class _StudentShellState extends ConsumerState<StudentShell> {
   /// [_maybePushFlow], which no-ops while this is set — rapid storms
   /// settle on exactly one flow.
   var _flowOpen = false;
+
+  /// Resolve in flight (initial mount, taps, retries): the locked shell
+  /// shows a slim "Checking enrollment…" row instead of dead silence
+  /// while the store read runs. Never stuck on: every conclusion path
+  /// clears it for its own generation.
+  var _resolving = false;
+
+  /// Last resolve hit a transient store failure: parked locked with a
+  /// visible Retry (every tap visibly re-attempts — a silent abort is
+  /// what read as "retry does nothing"). Cleared on every new resolve
+  /// start; Dismiss hides it until the next failure.
+  var _storeError = false;
+
+  /// Latched on any enrolled resolve: distinguishes sign-out (account
+  /// gone AFTER enrollment — park locked, never push) from a cold-start
+  /// account gap (unknown — do nothing and wait for arrival). Never
+  /// gates the signed-in paths.
+  var _wasEnrolled = false;
+
+  /// Resolve single-flight: mount, account/identity listeners and taps
+  /// all funnel here, and only one store read runs at a time, so rapid
+  /// triggers settle instead of overlapping. Extra triggers during a
+  /// flight set [_resolveQueued] and re-run once after (never dropped,
+  /// never overlapping).
+  var _resolveBusy = false;
+  var _resolveQueued = false;
 
   @override
   void dispose() {
@@ -617,7 +651,7 @@ class _StudentShellState extends ConsumerState<StudentShell> {
     // the setup flow (no-dead-end rule — the flow push is the only way
     // forward now the Account entry surfaces are gone). The push itself is
     // resolve-gated (see [_refreshEnrollmentState] → [_applyResolved]) so
-    // a stale lock racing an enrolled relink never prompts redundantly.
+    // a stale lock racing an enrolled relink never pushes redundantly.
     if (_tabsLocked && (i == 0 || i == 1)) {
       _stayOnAccountAndPushFlow();
       return;
@@ -739,8 +773,16 @@ class _StudentShellState extends ConsumerState<StudentShell> {
   /// linked identity, else one relink attempt (stored enrollment read for
   /// this Gmail — covers the sign-in → tab-build race where linked is
   /// still null). Returns true = enrolled (gate stays shut), false =
-  /// genuinely unenrolled (push), null = stale/aborted (newer gate owns
-  /// the decision — caller must do nothing, never push/pop).
+  /// signed-in but genuinely unenrolled (push), null = unknown/stale
+  /// (newer gate owns the decision, or the account itself is not known
+  /// yet — caller must do nothing, never push/pop). The null-account
+  /// case is load-bearing: on a cold start (notably the first launch
+  /// after an update, when Firebase Auth + Keystore re-init delay the
+  /// session) acct reads null while the persisted session is still
+  /// restoring — misreading that as unenrolled auto-pushes the setup
+  /// flow over an enrolled user, who must then kill + reopen to land on
+  /// Mark. The account listener re-resolves on arrival, so deferring
+  /// costs nothing and a premature push costs a full phantom enroll.
   SignedAccount? _readCurrentAccount() {
     try {
       final streamed = ref.read(accountProvider).valueOrNull;
@@ -756,7 +798,14 @@ class _StudentShellState extends ConsumerState<StudentShell> {
     }
   }
 
-  Future<bool?> _resolveCurrentEnrollment(int gen) async {
+  /// Gate resolve outcome: `enrolled` unlocks, `unenrolled` parks +
+  /// pushes setup, `signedOut` parks locked WITHOUT pushing (account
+  /// vanished after enrollment), `unknown` aborts silently (stale
+  /// generation, transient store failure, account not known yet — never
+  /// push, never park, except errors which flag the visible Retry).
+  /// Reads are prompt-free single-slot: empty IS empty (no tier
+  /// confusion), so no contradiction rule is needed.
+  Future<_GateResolve> _resolveCurrentEnrollment(int gen) async {
     var acct = _readCurrentAccount();
     LinkedIdentity? linked;
     try {
@@ -764,16 +813,37 @@ class _StudentShellState extends ConsumerState<StudentShell> {
     } catch (_) {
       linked = null;
     }
-    if (_linkedMatchesAccount(acct, linked)) return true;
-    if (acct == null) return false;
+    if (_linkedMatchesAccount(acct, linked)) {
+      return _GateResolve.enrolled;
+    }
+    if (acct == null) {
+      // Signed-out after enrollment parks (never pushes); a cold-start
+      // gap with no history yet simply waits for the account listener.
+      return _wasEnrolled
+          ? _GateResolve.signedOut
+          : _GateResolve.unknown;
+    }
     final want = acct.email.trim().toLowerCase();
     // Async gap: the store read + provider touch below may outlive a
-    // rapid switch or disposal. [relinkLinkedIdentity] is fail-soft (never
-    // throws, swallows dead-screen touches), so awaiting it is safe.
+    // rapid switch or disposal. [attemptUnlockIdentity] is fail-soft
+    // (never throws, swallows dead-screen touches), so awaiting it is
+    // safe.
+    UnlockOutcome outcome = UnlockOutcome.empty;
     try {
-      await relinkLinkedIdentity(ref, acct);
-    } catch (_) {}
-    if (!mounted || gen != _gateGen) return null;
+      outcome = await attemptUnlockIdentity(ref, acct);
+    } catch (_) {
+      outcome = UnlockOutcome.error;
+    }
+    // A store failure is unknown, never unenrolled: flag the visible
+    // Retry (a silent abort is what read as "retry does nothing") and
+    // abort the resolve — the account listener and locked-tab taps retry.
+    if (outcome == UnlockOutcome.error) {
+      if (mounted) {
+        setState(() => _storeError = true);
+      }
+      return _GateResolve.unknown;
+    }
+    if (!mounted || gen != _gateGen) return _GateResolve.unknown;
     final freshAcct = _readCurrentAccount();
     LinkedIdentity? freshLinked;
     try {
@@ -782,36 +852,39 @@ class _StudentShellState extends ConsumerState<StudentShell> {
       freshLinked = null;
     }
     final freshWant = freshAcct?.email.trim().toLowerCase() ?? '';
-    if (freshWant != want) return null;
-    return _linkedMatchesAccount(freshAcct, freshLinked);
+    if (freshWant != want) return _GateResolve.unknown;
+    if (_linkedMatchesAccount(freshAcct, freshLinked)) {
+      return _GateResolve.enrolled;
+    }
+    return _GateResolve.unenrolled;
   }
 
   /// First-frame resolve: the shell mounts on Accounts (index 2). An
   /// enrolled current account advances to Mark once proven; anything else
   /// stays on Accounts with Mark/Courses locked and auto-pushes the setup
-  /// flow (single-flight). Generation-guarded so a switch racing mount
-  /// cannot land the wrong tab or push a stale flow.
+  /// flow (single-flight) — except sign-out (park, no push) and unknown
+  /// (do nothing). Serialized with every other trigger via
+  /// [_enqueueResolve] (never overlapping reads).
   Future<void> _initialResolve() async {
     if (!mounted) return;
-    final gen = ++_gateGen;
-    final resolved = await _resolveCurrentEnrollment(gen);
-    if (!mounted || gen != _gateGen) return;
-    if (resolved == null) return;
-    _applyResolved(resolved, gen);
+    await _enqueueResolve();
   }
 
   /// Applies a resolve result: unlocks + advances to Mark on enrolled,
-  /// locks + parks on Accounts and auto-pushes ONE SetupFlowScreen when
-  /// not. The Mark advance fires only on the locked → unlocked transition
-  /// (or the initial resolve) while sitting on Accounts — an enrolled user
-  /// browsing Accounts is never yanked away. The lock → Accounts move fires
-  /// whenever the current tab is unreachable, so sign-out / unenrolled
-  /// switches can never strand the UI on bare Mark/Courses. Enrolled never
-  /// pushes (the reported original bug stays fixed): the push lives only
-  /// on the unenrolled branch, behind the generation + single-flight
-  /// guards in [_maybePushFlow].
-  void _applyResolved(bool enrolled, int gen) {
+  /// locks + parks on Accounts and auto-pushes ONE SetupFlowScreen on
+  /// unenrolled; signedOut parks locked with NO push (sign-out is not
+  /// unenrollment). The Mark advance fires only on the locked → unlocked
+  /// transition (or the initial resolve) while sitting on Accounts — an
+  /// enrolled user browsing Accounts is never yanked away. The lock →
+  /// Accounts move fires whenever the current tab is unreachable, so
+  /// sign-out / unenrolled switches can never strand the UI on bare
+  /// Mark/Courses. Enrolled never pushes (the reported original bug stays
+  /// fixed): the push lives only on the unenrolled branch, behind the
+  /// generation + single-flight guards in [_maybePushFlow].
+  void _applyResolved(_GateResolve resolved, int gen) {
     if (!mounted || gen != _gateGen) return;
+    final enrolled = resolved == _GateResolve.enrolled;
+    if (enrolled) _wasEnrolled = true;
     if (enrolled) {
       // Advance to Mark only from the Account ROOT: while the auto-pushed
       // flow is open above the shell, the user stays in it to finish
@@ -861,7 +934,12 @@ class _StudentShellState extends ConsumerState<StudentShell> {
       setState(() => _index = 2);
       _animateTo(2, from);
     }
-    _maybePushFlow(gen);
+    // Signed-out parks locked with NO push (sign-out is not
+    // unenrollment). The unlocked case early-returned above and never
+    // reaches this lock.
+    if (resolved == _GateResolve.unenrolled) {
+      _maybePushFlow(gen);
+    }
   }
 
   /// Auto-push ONE SetupFlowScreen on the shell ROOT navigator (covers all
@@ -875,6 +953,15 @@ class _StudentShellState extends ConsumerState<StudentShell> {
   /// already ran). Mounted-checked throughout; Navigator lookup is
   /// fail-soft so a dead context never crashes. Rapid storms settle on
   /// exactly one flow: the first push wins, the rest no-op on [_flowOpen].
+  ///
+  /// Completion/back drive the pop from the ROOT navigator captured at
+  /// push time — never from this State's mounted flag or context. The
+  /// pushed route outlives the shell: a bare mode switch (mark-screen
+  /// Switch mode, in-flow sign-out) disposes this State while the flow
+  /// stays open, and a `!mounted` guard would turn every later Complete
+  /// into a silent no-op (stuck role hub). `popUntil` past every
+  /// `setupFlow` route (not a single pop) so a remount-stacked duplicate
+  /// can never leave its twin behind.
   void _maybePushFlow(int gen) {
     if (!mounted) return;
     if (gen != _gateGen) return;
@@ -895,17 +982,17 @@ class _StudentShellState extends ConsumerState<StudentShell> {
             name: ProxRoutes.setupFlow,
             child: SetupFlowScreen(
               onFirstBack: () async {
-                if (!mounted) return;
                 try {
-                  final n = Navigator.of(context, rootNavigator: true);
-                  if (n.canPop()) n.pop();
+                  root.popUntil((route) =>
+                      route.isFirst ||
+                      route.settings.name != ProxRoutes.setupFlow);
                 } catch (_) {}
               },
               onComplete: () async {
-                if (!mounted) return;
                 try {
-                  final n = Navigator.of(context, rootNavigator: true);
-                  if (n.canPop()) n.pop();
+                  root.popUntil((route) =>
+                      route.isFirst ||
+                      route.settings.name != ProxRoutes.setupFlow);
                 } catch (_) {}
               },
             ),
@@ -920,15 +1007,114 @@ class _StudentShellState extends ConsumerState<StudentShell> {
 
   /// Re-resolve the CURRENT account's enrollment (initial mount, taps,
   /// swipes, identity / account changes, first registration all funnel
-  /// here). Stale generations abort silently — the newest resolve owns
-  /// navigation and the single auto-push.
+  /// here). Serialized: at most one store read runs; triggers during a
+  /// flight re-run once after (coalesced, never dropped).
   Future<void> _refreshEnrollmentState() async {
     if (!mounted) return;
-    final gen = ++_gateGen;
-    final resolved = await _resolveCurrentEnrollment(gen);
+    await _enqueueResolve();
+  }
+
+  /// Serialized resolve runner (see [_resolveBusy]): one pass per call,
+  /// plus one coalesced pass when triggers arrived mid-flight.
+  /// Generation-guarded per pass so a switch racing the read cannot land
+  /// the wrong tab or push a stale flow — with serialization the guard is
+  /// belt-and-braces (no other pass can interleave a generation bump).
+  Future<void> _enqueueResolve() async {
+    if (_resolveBusy) {
+      _resolveQueued = true;
+      return;
+    }
+    _resolveBusy = true;
+    try {
+      while (mounted) {
+        final gen = ++_gateGen;
+        _beginResolve();
+        try {
+          final resolved = await _resolveCurrentEnrollment(gen);
+          if (!mounted || gen != _gateGen) return;
+          if (resolved == _GateResolve.unknown) {
+            // Fall through: a queued trigger still gets its pass below.
+          } else {
+            _applyResolved(resolved, gen);
+          }
+        } finally {
+          _endResolve(gen);
+        }
+        if (!_resolveQueued) return;
+        _resolveQueued = false;
+      }
+    } finally {
+      _resolveBusy = false;
+    }
+  }
+
+  /// Marks a resolve start: spinner on, previous error cleared. Rebuilds
+  /// only while locked (the only state where the slot is visible) —
+  /// unlocked resolves flip flags silently with zero frames. Safe from
+  /// tap/listener/post-frame contexts (never from build).
+  void _beginResolve() {
+    _storeError = false;
+    _resolving = true;
+    if (mounted && _tabsLocked) setState(() {});
+  }
+
+  /// Marks this generation concluded: clears the spinner only if no newer
+  /// resolve has started since (a stale conclusion must not hide a live
+  /// spinner).
+  void _endResolve(int gen) {
     if (!mounted || gen != _gateGen) return;
-    if (resolved == null) return;
-    _applyResolved(resolved, gen);
+    _resolving = false;
+    if (_tabsLocked) setState(() {});
+  }
+
+  /// Resolve slot (locked only): spinner while a resolve runs, or the
+  /// transient-failure banner. Renders just above the tab bar (never
+  /// overlaid on content, never pushing the page down from the top).
+  /// Empty while unlocked or while there is nothing to say. The error
+  /// banner hides via X or the next resolve start.
+  Widget _resolveSlot() {
+    Widget? slot;
+    if (_tabsLocked && _resolving) {
+      slot = Builder(builder: (context) {
+        return Center(
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const SizedBox(
+                width: 14,
+                height: 14,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+              const SizedBox(width: ProxSpacing.sm),
+              Text(
+                'Checking enrollment…',
+                style: ProxType.caption(
+                    color:
+                        ProximityColors.of(context).contentSecondary),
+              ),
+            ],
+          ),
+        );
+      });
+    } else if (_storeError && _tabsLocked) {
+      slot = _UnlockNudge(
+        message: 'Couldn’t reach secure storage — try again.',
+        onRetry: () => unawaited(_refreshEnrollmentState()),
+        onDismiss: () => setState(() => _storeError = false),
+      );
+    }
+    if (slot == null) return const SizedBox.shrink();
+    // Plain padding: the shell edge body already clears the system nav
+    // bar below, so no SafeArea here (a top SafeArea would float the
+    // slot mid-screen; a bottom one would double-pad).
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(
+          ProxSpacing.screenMargin,
+          ProxSpacing.sm,
+          ProxSpacing.screenMargin,
+          ProxSpacing.sm),
+      child: slot,
+    );
   }
 
   void _armGate() {
@@ -991,36 +1177,49 @@ class _StudentShellState extends ConsumerState<StudentShell> {
         // classic inset layout unchanged.
         extendBody: isMobile,
         body: _ShellEdgeBody(
-          child: PageView(
-            // Finger-locked paging (WhatsApp pattern): the page tracks the
-            // finger 1:1 and snaps on release — every tab, centre included
-            // (no gesture-arena fling to lose). [_KeepAlivePage] preserves
-            // each tab's stack + scroll exactly as the old IndexedStack did.
-            controller: _pages,
-            physics: (_pageLocked || ProxMotion.reduced(context))
-                ? const NeverScrollableScrollPhysics()
-                : const PageScrollPhysics(),
-            onPageChanged: _syncIndexFromPage,
+          // Resolve slot rides BELOW the pages, just above the tab bar
+          // (never overlaid on content, never pushing the Account page
+          // down from the top): spinner while a resolve runs, then the
+          // transient-failure banner. Locked-tab taps/swipes re-resolve
+          // too.
+          child: Column(
             children: [
-              for (var i = 0; i < 3; i++)
-                _KeepAlivePage(
-                  // Stable page identity (see [_KeepAlivePage]): the slot
-                  // always retakes its own GlobalKey'd Navigator.
-                  key: ValueKey('student-tab-$i'),
-                  child: Navigator(
-                    key: _nav(i),
-                    observers: [_navObservers[i]],
-                    onGenerateRoute: (s) => _tabRoute(
-                      s,
-                      [
-                        const StudentHomeScreen(),
-                        const MyAttendanceScreen(),
-                        StudentAccountScreen(key: accountTabKey),
-                      ][i],
+              Expanded(
+                child: PageView(
+                // Finger-locked paging (WhatsApp pattern): the page tracks the
+                // finger 1:1 and snaps on release — every tab, centre included
+                // (no gesture-arena fling to lose). [_KeepAlivePage] preserves
+                // each tab's stack + scroll exactly as the old IndexedStack did.
+                controller: _pages,
+                physics: (_pageLocked || ProxMotion.reduced(context))
+                    ? const NeverScrollableScrollPhysics()
+                    : const PageScrollPhysics(),
+                onPageChanged: _syncIndexFromPage,
+                children: [
+                  for (var i = 0; i < 3; i++)
+                    _KeepAlivePage(
+                      // Stable page identity (see [_KeepAlivePage]): the slot
+                      // always retakes its own GlobalKey'd Navigator.
+                      key: ValueKey('student-tab-$i'),
+                      child: Navigator(
+                        key: _nav(i),
+                        observers: [_navObservers[i]],
+                        onGenerateRoute: (s) => _tabRoute(
+                          s,
+                          [
+                            const StudentHomeScreen(),
+                            const MyAttendanceScreen(),
+                            StudentAccountScreen(key: accountTabKey),
+                          ][i],
+                        ),
+                        onUnknownRoute: proxOnUnknownRoute,
+                      ),
                     ),
-                    onUnknownRoute: proxOnUnknownRoute,
-                  ),
-                ),
+                ],
+              ),
+              ),
+              // Resolve slot below the pages, just above the tab bar.
+              _resolveSlot(),
             ],
           ),
         ),
@@ -1047,6 +1246,70 @@ class _StudentShellState extends ConsumerState<StudentShell> {
               icon: const _AccountTabIcon(active: false),
               activeIcon: const _AccountTabIcon(active: true),
               label: 'Account',
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Resolve-retry banner (student shell only): names the transient
+/// failure with an explicit retry. Static — no timers, settle-safe.
+class _UnlockNudge extends StatelessWidget {
+  final VoidCallback onRetry;
+  final VoidCallback onDismiss;
+  final String? message;
+
+  const _UnlockNudge(
+      {required this.onRetry, required this.onDismiss, this.message});
+
+  @override
+  Widget build(BuildContext context) {
+    final c = ProximityColors.of(context);
+    return Material(
+      color: c.surfaceRaised,
+      borderRadius: BorderRadius.circular(ProxRadii.card),
+      elevation: 2,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(
+            ProxSpacing.md, ProxSpacing.sm, ProxSpacing.xs, ProxSpacing.sm),
+        // Uncrowded row: the message wraps to 3 lines instead of
+        // ellipsizing colleagues out, Retry is compact, and the dismiss
+        // X keeps its tap target with zero extra padding — nothing clips
+        // on 360dp screens.
+        child: Row(
+          children: [
+            Icon(Icons.lock_outline,
+                size: 20, color: c.contentSecondary),
+            const SizedBox(width: ProxSpacing.sm),
+            Expanded(
+              child: Text(
+                message ?? 'Couldn’t reach secure storage — try again.',
+                style: ProxType.body(color: c.contentPrimary),
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            TextButton(
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding:
+                    const EdgeInsets.symmetric(horizontal: ProxSpacing.sm),
+              ),
+              onPressed: onRetry,
+              child: const Text('Retry'),
+            ),
+            IconButton(
+              tooltip: 'Dismiss',
+              iconSize: 20,
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(
+                minWidth: ProxSpacing.minTap,
+                minHeight: ProxSpacing.minTap,
+              ),
+              onPressed: onDismiss,
+              icon: const Icon(Icons.close),
             ),
           ],
         ),

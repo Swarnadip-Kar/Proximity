@@ -110,6 +110,18 @@ abstract class HostDriver {
     List<int>? windowNos,
   });
 
+  /// Pushes the cumulative-class base (completed sessions before this
+  /// visit) to the live server so the gated `classNo` students render
+  /// matches the prof `Class N` header (in-visit round + base). 0 keeps
+  /// legacy in-visit numbering. Best-effort when not hosting.
+  Future<void> setClassBase(int base);
+
+  /// Rewinds the server's in-visit round number without touching the tally
+  /// (discard / draft-resume path — the Take host owns both sides, so the
+  /// gated `classNo` must rewind with it or idle students keep reading the
+  /// discarded round). Best-effort when not hosting.
+  Future<void> syncWindowNo(int n);
+
   /// Switches the announced/advertised IP (professor picks the right NIC
   /// when several show up, e.g. VPN vs WiFi). Next beacons use it.
   Future<void> setAnnounceHost(String ip);
@@ -165,6 +177,15 @@ abstract class HostDriver {
   /// Returns pinned count.
   Future<int> hydrateStudentPins(Map<String, String> emailToPkSHex) async =>
       0;
+
+  /// Mid-window pin-convergence hook: set by the hosting screen to refresh
+  /// directory pins when a prove lands on a stale pin. The driver invokes
+  /// it (debounced) on pin-disagreement verdicts — invalid `unknown-pkS`
+  /// or flagged `unverified-student-key`/`pin-mismatch` marks — so a
+  /// student who re-enrolled mid-class converges instead of disagreeing
+  /// all session. Null = no refresh (default; offline hosts simply keep
+  /// flagging until the next window-start prefetch).
+  set onUnknownPkSHook(void Function()? fn) {}
 }
 
 /// Arms the lecture-key pin publisher (idempotent — re-arming replaces
@@ -431,21 +452,15 @@ class RealHostDriver implements HostDriver {
   /// [expectedAirKey]/[expectedUuid] cover both formats (v2 `type:hex`,
   /// v1 `uuid:`) so mixed fleets interoperate.
   ///
-  /// M2 hop mapping (honest): air packets carry NO TTL byte, so hop is
-  /// derived ONLY from the v3 relayed bit — v2 direct or unflagged v3 maps
-  /// hop 0 (RSSI gate does the proximity work), v3 relayed maps hop 1
-  /// (relayed branch, flagged, RSSI still gates via kRssiRelayMinDbm
-  /// upstream). Legacy v1 UUIDs map hop 0 with legacy:true (hop0-assumed
-  /// log). `ttl` is never used as hop (it is always kTtlOriginate=3 on
-  /// receipt, which satisfies neither verify branch — the old stub-masked
-  /// bug). kMaxRelayHop(2) stays the verify-side ceiling; single re-air
-  /// (hop 1) is the only relayed value this path can produce.
+  /// Hop mapping: v3 b2..b3 hop count rides the sighting (0 = direct,
+  /// 1-2 = relayed, enforced at kMaxRelayHop upstream); v2 maps hop 0;
+  /// legacy v1 UUIDs map hop 0 with legacy:true (hop0-assumed log).
   static RadioSighting? matchResponse(
       ProxBleEngine engine, String expectedAirKey, String expectedUuid) {
     for (final s in engine.byRssiDesc) {
       if (s.isResponse &&
           (s.key == expectedAirKey || s.key == expectedUuid)) {
-        final hop = s.relayed ? 1 : 0;
+        final hop = s.legacy ? 0 : s.hop;
         BleLog.log('BLE',
             'response sighting match rssi=${s.rssiDbm} hop=$hop relayed=${s.relayed}');
         return RadioSighting(rssiDbm: s.rssiDbm, hop: hop, legacy: s.legacy);
@@ -551,14 +566,23 @@ class RealHostDriver implements HostDriver {
     // now (Firestore-independent HTTPS, never blocks hosting — failure
     // degrades to the `revocation-stale` review flag) plus a periodic
     // refresh for long-lived sessions (no-op unless stale; cancelled on
-    // teardown). Hash reads prefer the secure-store backend when the
-    // device store serves one (see DeviceStore.revocationHashStore).
+    // teardown). Prompt-free by design: the hash travels in the prefs
+    // sidecar (see DeviceStore.revocationHashStore — null on every
+    // backend), never behind a prompt that could race the
+    // unlock below.
     unawaited(RevocationCache.refreshBestEffort(
         hashStore: _store.revocationHashStore));
     _crlRefresh?.cancel();
     _crlRefresh = RevocationCache.schedulePeriodicRefresh(
         hashStore: _store.revocationHashStore);
-    final stored = await _store.readEnrollment();
+    // Advisory-only read (see below): a store failure must not break
+    // hosting start — degrade to no-chain, exactly like a missing doc.
+    StoredEnrollment? stored;
+    try {
+      stored = await _store.readEnrollment();
+    } catch (_) {
+      stored = null;
+    }
     // Advisory revocation review for the host binding's chain (security §2
     // residual): offline serial-vs-CRL flags, log only — hosting stays
     // offline-capable (fail-open; missing/empty chains keep the existing
@@ -622,6 +646,9 @@ class RealHostDriver implements HostDriver {
         BleLog.log('NET', 'prove $email -> $decision ($reason)');
         _applyDupFaceToken(email, reason);
         _applyIntegrityFlag(email, reason);
+        _applyUnverifiedKeyFlag(email, reason);
+        _clearStaleReviewFlag(email, decision, reason);
+        _noteUnknownPkSForPinRefresh(email, reason);
       },
       tally: _tally,
       sessionOrg: sessionOrg,
@@ -776,23 +803,20 @@ class RealHostDriver implements HostDriver {
     _scanHold?.cancel(); // retake owns the scan from here
     _engine.relayEnabled = false; // professors originate, never relay
     BleLog.log('MESH', 'mesh off (prof originates, never relays)');
-    try {
-      await _engine.startScanning(deferIfNotReady: true);
-    } catch (e) {
-      BleLog.log('BLE', 'prof scan start FAILED: $e');
-    }
+    // Option A: professors never scan. The return-sighting lookup the
+    // scan fed is advisory-only now (verify never refuses on
+    // no-sighting), and students transmit nothing to hear — a whole
+    // window of scanning buys battery drain and a confusing
+    // "BLE scan active" line, no information.
     try {
       await _engine.startProfRotation(window);
       BleLog.log('BLE', 'prof advertising challenges (10s rotation)');
     } catch (e) {
       BleLog.log('BLE', 'prof ADV start FAILED: $e');
-      // Half-open cleanup: the window + scan above succeeded, so unwind
-      // them before surfacing — never leave a live window with no beacons.
+      // Half-open cleanup: the window above succeeded, so unwind it
+      // before surfacing — never leave a live window with no beacons.
       try {
         server.closeWindow();
-      } catch (_) {}
-      try {
-        await _engine.stopScanOnly();
       } catch (_) {}
       rethrow;
     }
@@ -939,29 +963,23 @@ class RealHostDriver implements HostDriver {
       }
     } catch (_) {}
     try {
-      // Keep scanning: late student responses still arrive for ~seconds
-      // after close and must be heard (their POSTs were already sent).
-      await _engine.stop(keepScanning: true);
+      // No scan to hold: professors never scan (Option A) — stop
+      // everything, keep advertising idle hints below for discoverability.
+      await _engine.stop();
     } catch (_) {}
     // Hosting continues: resume idle hints so the waiting class stays
     // discoverable for the retake (rotation only runs inside windows).
     try {
       await _engine.startIdleHintRotation();
     } catch (_) {}
-    try {
-      await _engine.startScanning(deferIfNotReady: true);
-    } catch (_) {}
     // Grace: the server window stays OPEN for the linger, so proofs
-    // already on the wire (or a last rotation token) still mark. Only
-    // then does the window hard-close. A retake/end meanwhile cancels
-    // this timer and owns the window immediately — so a firing timer
-    // always means grace elapsed with no new window: close unconditionally.
+    // already on the wire still mark. Only then does the window
+    // hard-close. A retake/end meanwhile cancels this timer and owns the
+    // window immediately — so a firing timer always means grace elapsed
+    // with no new window: close unconditionally.
     _scanHold = Timer(scanLinger, () async {
       _server?.closeWindow();
-      try {
-        await _engine.stopScanOnly();
-        BleLog.log('BLE', 'post-window grace done (window closed, scan off)');
-      } catch (_) {}
+      BleLog.log('BLE', 'post-window grace done (window closed)');
     });
     BleLog.log('BLE', 'window stopped (grace running)');
   }
@@ -1039,13 +1057,97 @@ class RealHostDriver implements HostDriver {
     BleLog.log('SEC', 'integrity flagged (tainted device, kept present): $me');
   }
 
-  /// Test seam: applies the same flag parsing as the live `onProve`
-  /// callback (dup + integrity) without needing a full HTTPS prove round.
+  /// Test seam: applies the same parsing as the live `onProve`
+  /// callback (dup + integrity + unverified-key + stale-flag clearing +
+  /// unknown-pkS pin-refresh trigger) without needing a full HTTPS prove
+  /// round.
   /// The tally must already hold the email (server marks before flagging);
   /// unknown emails no-op, exactly like the live path.
-  void applyProveFlagsForTest(String email, String reason) {
+  void applyProveFlagsForTest(String email, String reason,
+      [String decision = 'confirmed']) {
     _applyDupFaceToken(email, reason);
     _applyIntegrityFlag(email, reason);
+    _applyUnverifiedKeyFlag(email, reason);
+    _clearStaleReviewFlag(email, decision, reason);
+    _noteUnknownPkSForPinRefresh(email, reason);
+  }
+
+  /// Live Verified convergence (roster realtime fix): a marked prove
+  /// (`confirmed`/`late`) carrying NONE of the review tokens
+  /// (`integrity-flagged`, `unverified-student-key`, `dupface:`) proves the
+  /// current device + key clean — so a previously-flagged row flips back to
+  /// Verified on this prove, with no manual refresh, no re-resolve, no
+  /// re-tap. Previously flags only ever SET here, so Unverified stuck
+  /// forever even after the student re-enrolled and marked cleanly.
+  /// Dup-group members are excluded: their red Duplicate state is owned by
+  /// [_dupGroups] + the professor's 1-tap override, never auto-cleared.
+  /// Pure tally effect (clearFaceFlag no-ops without a row); the 1s/2s
+  /// roster tick already rebuilds on the fingerprint flip.
+  void _clearStaleReviewFlag(String email, String decision, String reason) {
+    if (decision != 'confirmed' && decision != 'late') return;
+    if (isIntegrityFlaggedReason(reason)) return;
+    if (reason.contains('unverified-student-key')) return;
+    for (final seg in reason.split('|')) {
+      if (seg.trim().startsWith('dupface:')) {
+        return;
+      }
+    }
+    final me = email.trim().toLowerCase();
+    if (me.isEmpty) return;
+    if ((_dupGroups[me] ?? const <String>{}).isNotEmpty) return;
+    _tally.clearFaceFlag(me);
+  }
+
+  /// Re-key review flag: a pinned email that marked under a new key
+  /// (server `unverified-student-key` token) lands in the roster review
+  /// set like every other flag — the professor sees flagged, never a
+  /// silent mark. Unknown/unmarked emails no-op (their own prove plants
+  /// the flag symmetrically when it lands).
+  void _applyUnverifiedKeyFlag(String email, String reason) {
+    if (!reason.contains('unverified-student-key')) return;
+    final me = email.trim().toLowerCase();
+    if (me.isEmpty) return;
+    _tally.setFaceFlag(me);
+    BleLog.log('SEC', 'unverified student key (re-enrolled? review): $me');
+  }
+
+  /// Mid-window pin-convergence trigger (see [HostDriver.onUnknownPkSHook]):
+  /// invokes the hosting screen's refresh at most once per
+  /// [unknownPkSRefreshThrottle]. Best-effort, never throws — an offline
+  /// host simply keeps refusing until the next window-start prefetch.
+  Duration unknownPkSRefreshThrottle = const Duration(seconds: 60);
+  DateTime? _lastUnknownPkSRefresh;
+  void Function()? _onUnknownPkSHook;
+
+  /// Test seam: forwards to [_noteUnknownPkSForPinRefresh] without needing
+  /// a full HTTPS prove round.
+  void noteUnknownPkSForPinRefreshForTest(String email, String reason) =>
+      _noteUnknownPkSForPinRefresh(email, reason);
+
+  @override
+  set onUnknownPkSHook(void Function()? fn) => _onUnknownPkSHook = fn;
+
+  void _noteUnknownPkSForPinRefresh(String email, String reason) {
+    // Fires on the legacy invalid token AND the mark-with-flag tokens:
+    // both mean "pin disagrees with the presented key" and both benefit
+    // from a background directory refresh (convergence clears the flag
+    // on subsequent proofs).
+    if (!reason.contains('unknown-pkS') &&
+        !reason.contains('pin-mismatch') &&
+        !reason.contains('unverified-student-key')) {
+      return;
+    }
+    final now = DateTime.now().toUtc();
+    final last = _lastUnknownPkSRefresh;
+    if (last != null && now.difference(last) < unknownPkSRefreshThrottle) {
+      return;
+    }
+    _lastUnknownPkSRefresh = now;
+    BleLog.log('SEC',
+        'unknown-pkS for ${email.trim().toLowerCase()} — refreshing directory pins in background');
+    try {
+      _onUnknownPkSHook?.call();
+    } catch (_) {}
   }
 
   /// Parses the server's `dupface:a,b` reason token into roster flags +
@@ -1149,8 +1251,32 @@ class RealHostDriver implements HostDriver {
   }) async {
     _tally.restore(
         windows: windows, names: names, rolls: rolls, windowNos: windowNos);
+    // The fresh server starts at round 0 while the draft resumes at N —
+    // sync it so idle gated `classNo` matches the prof header at once
+    // instead of lagging until the next Take-another.
+    try {
+      final nos = _tally.windowNos;
+      if (_server != null && nos.isNotEmpty) {
+        _server!.syncWindowNo(nos.last);
+      }
+    } catch (_) {}
     BleLog.log('SESSION',
         'tally restored: windows ${_tally.windowNos} (${_tally.size} records)');
+  }
+
+  @override
+  Future<void> setClassBase(int base) async {
+    try {
+      final s = _server;
+      if (s != null) s.sessionClassBase = base < 0 ? 0 : base;
+    } catch (_) {}
+  }
+
+  @override
+  Future<void> syncWindowNo(int n) async {
+    try {
+      _server?.syncWindowNo(n);
+    } catch (_) {}
   }
 
   @override
@@ -1180,6 +1306,8 @@ class RealHostDriver implements HostDriver {
     _scanHold = null;
     _crlRefresh?.cancel();
     _crlRefresh = null;
+    _onUnknownPkSHook = null; // hosting screen's pin-refresh hook dies here
+    _lastUnknownPkSRefresh = null;
     final announcer = _announcer;
     _announcer = null;
     final server = _server;
@@ -1264,6 +1392,9 @@ class FakeHostDriver implements HostDriver {
   Future<int> hydrateStudentPins(
           Map<String, String> emailToPkSHex) async =>
       0;
+
+  @override
+  set onUnknownPkSHook(void Function()? fn) {}
 
   @override
   TallyStore get tally => _tally;
@@ -1428,6 +1559,12 @@ class FakeHostDriver implements HostDriver {
     _tally.restore(
         windows: windows, names: names, rolls: rolls, windowNos: windowNos);
   }
+
+  @override
+  Future<void> setClassBase(int base) async {}
+
+  @override
+  Future<void> syncWindowNo(int n) async {}
 
   /// Test helper: seed manual queue.
   void seedManual(List<ManualRow> rows) {

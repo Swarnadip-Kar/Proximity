@@ -20,6 +20,7 @@ import 'core/app_config/force_update.dart';
 import 'core/security/integrity.dart';
 import 'core/auth.dart';
 import 'core/ble_radio.dart';
+import 'core/relay_policy.dart' show warmRelayPolicyCache;
 import 'core/cloud_sync.dart';
 import 'core/device_store.dart';
 import 'core/enrollment.dart';
@@ -138,28 +139,34 @@ Future<void> main() async {
     } catch (_) {}
     firebaseReady = true;
   }
-  // §5 integrity (2C): App Check before the first Firestore read, then the
-  // startup integrity snapshot (cached for the entry gates; sensitive ops
-  // re-probe fresh). Both fail-soft — offline marking never depends on them.
-  if (firebaseReady && !(_useEmulator && kDebugMode)) {
-    try {
-      await IntegrityAppCheck.ensureActivated();
-    } catch (_) {}
-  }
-  try {
-    await IntegrityGate.performCheck();
-  } catch (_) {}
-  // §6 force-update (H6): hydrate the disk-backed version floor BEFORE any
-  // gate runs, so a restart can never forget a floor it already saw (the
-  // pinned-APK restart bypass stays closed even when this launch is fully
-  // offline). Best-effort — a prefs failure degrades to memory-only.
-  try {
-    await ForceUpdate.hydrateCachedFloor();
-  } catch (_) {}
-  // Restore linked identity from secure device storage so sign-in state
-  // (Firebase Auth) + identity survive restarts with zero taps.
-  // Fail-open: secure storage may be unavailable (e.g. unsigned sim
-  // builds) — the app still starts, user simply enrolls.
+  // §5 integrity (2C) + §6 floor hydrate in PARALLEL (was sequential:
+  // AppCheck 8s + probe 8s = 16s black screen on slow phones). All
+  // fail-soft — offline marking never depends on them. Worst case now
+  // max(8s) instead of sum.
+  final skipAppCheck = !firebaseReady || (_useEmulator && kDebugMode);
+  await Future.wait([
+    if (!skipAppCheck)
+      (() async {
+        try {
+          await IntegrityAppCheck.ensureActivated();
+        } catch (_) {}
+      })(),
+    (() async {
+      try {
+        await IntegrityGate.performCheck();
+      } catch (_) {}
+    })(),
+    (() async {
+      try {
+        await ForceUpdate.hydrateCachedFloor();
+      } catch (_) {}
+    })(),
+  ]);
+  // Linked identity is NOT read here: the enrollment doc is unlocked on
+  // entering the student area (the shell resolve → `relinkLinkedIdentity`
+  // binds it there), and prove/enroll confirm per operation (presence at
+  // Save, HW-key grant + face at prove). Startup stays lean; an unread
+  // store simply starts de-identified (fail-open preserved).
   // Debug-only preview seeding: release ignores PROX_MODE entirely.
   final DeviceStore store = (kDebugMode &&
           (_debugMode == 'course' ||
@@ -167,24 +174,21 @@ Future<void> main() async {
               _debugMode == 'prof'))
       ? await _debugSeededStore()
       : SecureDeviceStore();
-  StoredEnrollment? stored;
-  try {
-    stored = await store.readEnrollment();
-  } catch (_) {
-    stored = null;
-  }
   // Restore the last-used mode (preview flag wins when given).
   // One Gmail may hold BOTH roles now: routing only checks that the cached
   // roles belong to the currently signed-in account AND include the saved
   // mode's role — never locks the user to a single mode. Offline professors
   // (skipped sign-in) restore by mode.
   String? savedMode;
-  try {
-    savedMode = await store.readMode();
-  } catch (_) {}
   Map<String, String>? cachedRole;
+  // Prefs reads in parallel (was two sequential disk hits on cold start).
   try {
-    cachedRole = await store.readRole();
+    final results = await Future.wait([
+      store.readMode().then((v) => v as Object?).catchError((_) => null),
+      store.readRole().then((v) => v as Object?).catchError((_) => null),
+    ]);
+    savedMode = results[0] as String?;
+    cachedRole = (results[1] as Map?)?.cast<String, String>();
   } catch (_) {}
   final authService = FirebaseAuthService(available: firebaseReady);
   SignedAccount? currentAcct;
@@ -246,13 +250,8 @@ Future<void> main() async {
     faceVerifier = const UnavailableFaceVerifier();
     deviceKey = const UnavailableDeviceKey();
   }
-  final LinkedIdentity? initialLinked = stored == null
-      ? null
-      : LinkedIdentity(
-          name: stored.name,
-          gmail: stored.email,
-          roll: stored.roll,
-          org: stored.org);
+  // Identity preseed is ALWAYS null at launch (see above): the shell
+  // resolve unlocks on entering the student area.
   final im = initialMode;
   // Preseed enrollment with the signed-in account so the enroll screen
   // doesn't ask for Google twice after landing sign-in.
@@ -297,8 +296,6 @@ Future<void> main() async {
                 },
               )),
         bleEngineProvider.overrideWithValue(bleEngine),
-        if (initialLinked != null)
-          linkedIdentityProvider.overrideWith((ref) => initialLinked),
         if (im != null) appModeProvider.overrideWith((ref) => im),
         enrollmentControllerProvider.overrideWith(
           (ref) => EnrollmentController(
@@ -329,6 +326,10 @@ Future<void> main() async {
   WidgetsBinding.instance.addPostFrameCallback((_) {
     _reassertEdgeToEdge();
     unawaited(_forceUpdateEntryBarrier());
+    // Warm the relay-policy cache (one RAM channel read, background): by
+    // the time browse arms the relay, low-end phones are already decided
+    // — and glass/shimmer affordances read the warmed value.
+    unawaited(warmRelayPolicyCache());
   });
 }
 
@@ -657,20 +658,17 @@ class AdaptiveScaffold extends StatelessWidget {
     }
     // Cupertino (iOS/macOS + all desktops route here via platform check):
     // every push in this app is a MaterialPageRoute (records, sessions,
-    // account, Take), which carries no Cupertino title — the automatic
-    // Cupertino back button then renders its "?" placeholder instead of a
-    // chevron. Never rely on it: explicit Cupertino back whenever the
-    // route can pop (custom `leading` still wins — e.g. Take's
-    // leave-with-save). Chevron-only (no previousTitle) so no route
-    // rename ever leaks into the bar.
+    // account, Take), which carries no Cupertino title — so the
+    // CupertinoNavigationBarBackButton used to render its "?" placeholder
+    // instead of a chevron here. Never rely on it: an explicit chevron
+    // below whenever the route can pop (custom `leading` still wins —
+    // e.g. Take's leave-with-save). Chevron-only (no previousTitle) so no
+    // route rename ever leaks into the bar.
     Widget? effectiveLeading = leading;
     if (effectiveLeading == null) {
       try {
         if (Navigator.maybeOf(context)?.canPop() ?? false) {
-          effectiveLeading = CupertinoNavigationBarBackButton(
-            previousPageTitle: null,
-            onPressed: () => Navigator.maybeOf(context)?.maybePop(),
-          );
+          effectiveLeading = const _BackChevron();
         }
       } catch (_) {}
     }
@@ -692,20 +690,36 @@ class AdaptiveScaffold extends StatelessWidget {
   }
 }
 
-/// Platform back button: Cupertino chevron on iOS/macOS (where pushes are
-/// MaterialPageRoutes with no Cupertino title — the automatic button shows
-/// "?"), Material arrow elsewhere. Custom [onPressed] (e.g. Take's
-/// leave-with-save) is preserved on both; null pops (Cupertino's built-in
-/// default when onPressed is null).
+/// Platform back button: explicit chevron on iOS/macOS (where pushes are
+/// MaterialPageRoutes with no Cupertino title — the Cupertino back button
+/// showed "?" there), Material arrow elsewhere. Custom [onPressed] (e.g.
+/// Take's leave-with-save) is preserved on both; null pops.
 Widget adaptiveBackButton({VoidCallback? onPressed}) {
   // ignore: avoid-global-platform-check — platform selects the nav idiom.
   final cupertino = defaultTargetPlatform == TargetPlatform.iOS ||
       defaultTargetPlatform == TargetPlatform.macOS;
   if (cupertino) {
-    return CupertinoNavigationBarBackButton(
-      previousPageTitle: null,
-      onPressed: onPressed,
-    );
+    return _BackChevron(onPressed: onPressed);
   }
   return BackButton(onPressed: onPressed);
+}
+
+/// Explicit back chevron (back-button "?" fix): renders
+/// Icons.arrow_back_ios_new directly — the same chevron idiom, with zero
+/// dependence on route titles — so it can never degrade to the "?"
+/// placeholder on Apple platforms. Behavior matches the platform buttons
+/// (custom press preserved, null pops).
+class _BackChevron extends StatelessWidget {
+  final VoidCallback? onPressed;
+
+  const _BackChevron({this.onPressed});
+
+  @override
+  Widget build(BuildContext context) {
+    return IconButton(
+      icon: const Icon(Icons.arrow_back_ios_new),
+      tooltip: 'Back',
+      onPressed: onPressed ?? () => Navigator.maybeOf(context)?.maybePop(),
+    );
+  }
 }

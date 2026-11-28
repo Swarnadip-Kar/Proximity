@@ -33,11 +33,15 @@ library;
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:attested_secure_keys/attested_secure_keys.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:device_info_plus/device_info_plus.dart';
 import 'package:ed25519_edwards/ed25519_edwards.dart' as ed;
 import 'package:flutter/foundation.dart'
     show debugPrint, defaultTargetPlatform;
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:local_auth/local_auth.dart';
 import 'package:proximity_ble/ble.dart';
 import 'package:proximity_protocol/protocol.dart';
 
@@ -61,6 +65,7 @@ import 'cloud_sync.dart';
 import 'device_store.dart';
 import 'platformx.dart';
 import 'security/revocation_cache.dart';
+import 'security/user_presence.dart';
 import 'sync/device_hardware_id.dart';
 
 /// Enroll side-slot liveness bar (app-local policy, NOT a ticket break).
@@ -155,6 +160,9 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
   final PoseGate? _poseGate;
   // Cloud device binding (null in unit tests → local-only behavior).
   final CloudSync? _cloud;
+  // Explicit user presence at enrollment Save (biometric-or-credential;
+  // silent everywhere else — background writes never prompt).
+  final UserPresenceGate _presence;
   // NONE-tier law: software device keys can NEVER enroll, in any build
   // mode (the debug allowance was removed 2026-09-13 — debug enrolls like
   // release, against real secure hardware; unit tests use FakeDeviceKey at
@@ -171,7 +179,16 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
   ed.KeyPair? _keys;
   String? _faceId;
   String? _restoredRoll;
-  // Latest slot-naming refusal in enrollFace (pose/liveness FAIL names its
+
+  /// Last restore attempt found an enrollment doc for the current account
+  /// but could not unlock it (transient store failure, DKey unavailable)
+  /// — capture must show retry, NOT the generate-first copy. False after
+  /// any success, clean miss, mismatch, or account switch (those
+  /// genuinely need the key step or already hold keys).
+  bool _restoreLockedForAccount = false;
+
+  /// See [_restoreLockedForAccount].
+  bool get restoreLockedForAccount => _restoreLockedForAccount;  // Latest slot-naming refusal in enrollFace (pose/liveness FAIL names its
   // slot for the capture session's single-slot recapture). Null when the
   // last run did not refuse a slot. Cleared on each new scoring run + on
   // faceDone; the gallery stays untouched on every refusal either way.
@@ -202,6 +219,7 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
     CloudSync? cloud,
     LivenessGate? livenessGate,
     PoseGate? poseGate,
+    UserPresenceGate? presenceGate,
   })  : _auth = auth,
         _store = store,
         _verifier = verifier,
@@ -213,6 +231,9 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
         _liveness = livenessGate ?? HeuristicLivenessGate(),
         _poseGate = poseGate,
         _cloud = cloud,
+        // Explicit biometric/PIN at enrollment Save (tests inject
+        // FakePresenceGate; production confirms via local_auth).
+        _presence = presenceGate ?? LocalAuthPresenceGate(),
         super(EnrollmentState(
             phase: preseed == null
                 ? EnrollPhase.signedOut
@@ -256,6 +277,7 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
     _keys = null;
     _faceId = null;
     _restoredRoll = null;
+    _restoreLockedForAccount = false;
     if (current == null) {
       state = const EnrollmentState(phase: EnrollPhase.signedOut);
       return;
@@ -335,6 +357,7 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
     _keys = null;
     _faceId = null;
     _restoredRoll = null;
+    _restoreLockedForAccount = false;
     if (current == null) {
       state = const EnrollmentState(
           phase: EnrollPhase.error,
@@ -352,8 +375,21 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
 
   Future<void> _tryRestore(SignedAccount acct) async {
     final email = acct.email.toLowerCase();
-    final stored = await _store.readEnrollment();
-    if (stored == null || stored.email.toLowerCase() != email) return;
+    StoredEnrollment? stored;
+    try {
+      stored = await _store.readEnrollment();
+    } catch (_) {
+      // Transient read failure: unknown, retryable — never a clean miss.
+      // Flagged locked so capture offers retry, not key generation.
+      BleLog.log(
+          'SEC', 'enroll restore: secure store unreadable — retry');
+      _restoreLockedForAccount = true;
+      return;
+    }
+    if (stored == null || stored.email.toLowerCase() != email) {
+      _restoreLockedForAccount = false;
+      return;
+    }
     try {
       // Sealed path (production): unwrap needs THIS device's DKey — a
       // backup-restore clone carrying ciphertext fails here with
@@ -367,6 +403,7 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
       if (stored.sealedKeyHex.isEmpty) {
         BleLog.log('SEC',
             'enroll restore: unsealed legacy doc — re-enroll on hardware');
+        _restoreLockedForAccount = false;
         return;
       }
       ed.KeyPair keys;
@@ -379,6 +416,7 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
         // without a retrying refresh would hit the key gate.
         BleLog.log('SEC',
             'enroll restore: DKey unavailable, key locked (pk known)');
+        _restoreLockedForAccount = true;
         state = state.copyWith(
           phase: EnrollPhase.signedIn,
           pkHex: stored.pkHex,
@@ -399,12 +437,64 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
         final dk = _deviceKey;
         final Uint8List seed;
         if (dk is HwDeviceKey) {
-          seed = await dk.unsealEnrollment(
-            sealed: sealedBytes,
-            email: stored.email,
-            installId: await getOrCreateInstallId(_store),
-            pkS: Uint8List.fromList(hexDecode(stored.pkHex)),
-          );
+          // getOrCreate rethrows read failures (never a silent mint over
+          // locked data): park locked with retry instead of falling
+          // through to 'proceeding fresh'.
+          String installId;
+          try {
+            installId = await getOrCreateInstallId(_store);
+          } catch (_) {
+            BleLog.log(
+                'SEC', 'enroll restore: install identity unreadable — retry');
+            _restoreLockedForAccount = true;
+            return;
+          }
+          final pkSBytes = Uint8List.fromList(hexDecode(stored.pkHex));
+          String livePkDHex = '';
+          try {
+            livePkDHex = hexEncode(dk.pkD);
+          } catch (_) {}
+          final storedPkDHex = stored.pkDHex.trim().toLowerCase();
+          if (livePkDHex.isNotEmpty &&
+              storedPkDHex.isNotEmpty &&
+              storedPkDHex != livePkDHex.trim().toLowerCase()) {
+            BleLog.log('SEC',
+                'enroll restore: DKey rotated (stored pkD != live pkD) — re-enroll');
+            _restoreLockedForAccount = false;
+            state = state.copyWith(
+              phase: EnrollPhase.signedIn,
+              message: 'restore detected — re-enroll',
+            );
+            return;
+          }
+          try {
+            seed = await dk.unsealEnrollment(
+              sealed: sealedBytes,
+              email: stored.email,
+              installId: installId,
+              pkS: pkSBytes,
+            );
+          } on StateError {
+            // Fail-closed, classified (see classifyUnsealFailure): the
+            // terminal copy stays 'restore detected — re-enroll' but the
+            // log names the stage for field diagnosis.
+            final code = classifyUnsealFailure(
+              sealed: sealedBytes,
+              hwKeyPresent: true, // ensure() succeeded above
+              dekPresent: await dk.sealDekPresent(),
+              aadInputsComplete: stored.email.trim().isNotEmpty &&
+                  installId.isNotEmpty &&
+                  pkSBytes.isNotEmpty,
+              pkDMatchesStored: true, // pre-checked above
+            );
+            BleLog.log('SEC', 'enroll restore: SKey unwrap failed ($code)');
+            _restoreLockedForAccount = false;
+            state = state.copyWith(
+              phase: EnrollPhase.signedIn,
+              message: 'restore detected — re-enroll',
+            );
+            return;
+          }
         } else {
           seed = await _deviceKey.unseal(sealedBytes);
         }
@@ -414,6 +504,7 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
         if ('$e'.contains('restore detected')) {
           BleLog.log('SEC',
               'enroll restore detected (clone) — re-enroll required');
+          _restoreLockedForAccount = false;
           state = state.copyWith(
             phase: EnrollPhase.signedIn,
             message: 'restore detected — re-enroll',
@@ -424,6 +515,7 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
       }
       _keys = keys;
       _restoredRoll = stored.roll;
+      _restoreLockedForAccount = false;
       // Stale pipeline (pre-plugin templates or older plugin builds): the
       // key is still valid, but the face record is incomparable — keep the
       // key, drop the face, land on the key step for a fresh capture.
@@ -456,7 +548,9 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
     } catch (_) {
       // Corrupt store entry: ignore, proceed as fresh enrollment. Logged:
       // without this, a later Save fails with the misleading key-gate
-      // prompt while the log drawer stays silent.
+      // prompt while the log drawer stays silent. Unrecoverable either
+      // way — not a lock a retry could open.
+      _restoreLockedForAccount = false;
       BleLog.log('SEC', 'enroll restore failed, proceeding fresh');
     }
   }
@@ -495,10 +589,20 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
       state = state.copyWith(phase: EnrollPhase.error, message: '$e');
       return;
     }
+    // Bisect-probe inputs (see the outer catch below): declared OUTSIDE the
+    // try because catch cannot see try-locals. Assigned as each becomes
+    // ready; null means "not reached" and the probe is skipped.
+    Uint8List? probePkS;
+    String? probeInstallId;
+    // Preflight secure-lock reading for the catch below (null = preflight
+    // never ran / channel unreadable — the catch must not claim "no lock"
+    // when it doesn't know).
+    bool? preflightSecure;
     try {
       final kp = ProxCrypto.generateEdKeypair();
       final pkS = Uint8List.fromList(kp.publicKey.bytes.sublist(0, 32));
       final pkHex = hexEncode(pkS);
+      probePkS = pkS;
       // Budgets: every post-probe await below has a deadline so a hung
       // Keystore/TEE op fails visible (tap again) instead of stranding
       // the button with no prompt and no error. FSS touches stay
@@ -515,6 +619,7 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
       try {
         installId =
             await getOrCreateInstallId(_store).timeout(installIdBudget);
+        probeInstallId = installId;
       } on TimeoutException {
         state = state.copyWith(
             phase: EnrollPhase.error,
@@ -524,18 +629,94 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
       }
       BleLog.log('CRYPTO',
           'SKey install identity ready install=${installId.substring(0, 8)}…');
+      // Preflight (production HW path only — tests inject Fake/Software
+      // keys and never touch platform channels here): log the OS posture
+      // BEFORE the Keystore call so a returned System log names the cause.
+      // Background: the plugin's generateKey flattens all three fallback
+      // attempts (StrongBox+attest → TEE+attest → TEE plain) into one
+      // FlutterError with null details
+      // (AttestedSecureKeysPlugin.kt: "Key generation failed:
+      // ${lastError?.message}"), so Dart can never see the per-attempt
+      // exception class — only logcat
+      // (`AttestedSecureKeys generateKey: attempt #N failed: <Class>`) can.
+      // All three attempts share the fleet-wide UserAuthPolicy.none
+      // (use-time ungated), so auth binding can no longer fail any rung —
+      // a generic failure here is keystore/attestation, never the lock.
+      if (_deviceKey is HwDeviceKey) {
+        try {
+          final caps = await const AttestedSecureKeys()
+              .capabilities()
+              .timeout(const Duration(seconds: 5));
+          BleLog.log('CRYPTO',
+              'DKey preflight best=${caps.bestAvailableLevel.name} strongBox=${caps.hasStrongBox} tee=${caps.hasTee} attest=${caps.supportsKeyAttestation} bioGate=${caps.supportsBiometricGating} api=${caps.androidApiLevel}');
+        } catch (e) {
+          BleLog.log('CRYPTO', 'DKey preflight capabilities unreadable: $e');
+        }
+        try {
+          final supported = await LocalAuthentication()
+              .isDeviceSupported()
+              .timeout(const Duration(seconds: 5));
+          preflightSecure = supported;
+          BleLog.log('CRYPTO', 'DKey preflight deviceSecure=$supported');
+          if (!supported) {
+            state = state.copyWith(
+                phase: EnrollPhase.error,
+                message:
+                    'Couldn\u2019t create the device key — this phone has no screen lock set. Set a PIN + fingerprint in Settings \u2192 Security, then tap Generate device key again.');
+            BleLog.log('CRYPTO',
+                'DKey preflight refused: no screen lock (keystore cannot bind auth)');
+            return;
+          }
+        } catch (_) {
+          BleLog.log(
+              'CRYPTO', 'DKey preflight deviceSecure unknown (continuing)');
+        }
+        // Enrolled-biometric inventory (passive query, never a prompt):
+        // distinguishes "fingerprint truly enrolled" from "user believes it
+        // is" (Xiaomi face ≠ STRONG; an unenrolled fingerprint with only a
+        // PIN still fails STRONG-in-mask on strict KeyMints). Logged names
+        // only — never biometric data.
+        try {
+          final bios = await LocalAuthentication()
+              .getAvailableBiometrics()
+              .timeout(const Duration(seconds: 5));
+          BleLog.log('CRYPTO',
+              'DKey preflight biometrics=${bios.isEmpty ? 'none-enrolled' : bios.map((b) => b.name).join(',')}');
+        } catch (_) {
+          BleLog.log('CRYPTO', 'DKey preflight biometrics unknown');
+        }
+        // Device fingerprint for known-issue correlation (Redmi/MTK class,
+        // patch level, MIUI build string): shape/facts only, no identifiers
+        // beyond what the claim already carries (model/platform).
+        if (isAndroid) {
+          try {
+            final info = await DeviceInfoPlugin()
+                .androidInfo
+                .timeout(const Duration(seconds: 5));
+            BleLog.log('CRYPTO',
+                'DKey preflight device=${info.manufacturer} ${info.model} sdk=${info.version.sdkInt} patch=${info.version.securityPatch} build=${info.display}');
+          } catch (e) {
+            BleLog.log('CRYPTO', 'DKey preflight device unreadable: $e');
+          }
+        }
+      }
       // iOS assertion path: same-install re-enroll yields an assertion, not
       // an object — carry the previous enrollment credential key forward
-      // (same account only; anything else starts clean).
+      // (same account only; anything else starts clean). iOS-ONLY read:
+      // on Android this secure read costs a second biometric prompt for a
+      // value only the Apple branch consumes (field report: skip once,
+      // second prompt appears) — bindEnrollment ignores it there.
       var prevAppAttestCred = '';
-      try {
-        final prevStored = await _store.readEnrollment();
-        if (prevStored != null &&
-            prevStored.email.trim().toLowerCase() ==
-                acct.email.toLowerCase()) {
-          prevAppAttestCred = prevStored.appAttestCredKeyHex;
-        }
-      } catch (_) {}
+      if (isIOS) {
+        try {
+          final prevStored = await _store.readEnrollment();
+          if (prevStored != null &&
+              prevStored.email.trim().toLowerCase() ==
+                  acct.email.toLowerCase()) {
+            prevAppAttestCred = prevStored.appAttestCredKeyHex;
+          }
+        } catch (_) {}
+      }
       try {
         await _deviceKey
             .bindEnrollment(
@@ -563,17 +744,13 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
                 'Software-no-enroll: software device keys cannot enroll — use a mobile device with StrongBox/TEE or Secure Enclave.');
         return;
       }
-      // Re-enroll purge: the new HW key already replaced the old under the
-      // same alias (the plugin deletes first — Android deleteEntry, iOS
-      // deleteBlob), the SKey below replaces `_keys`, and the sealed doc is
-      // overwritten at upload. Drop the previous gallery template for this
-      // faceId too, so an aborted re-enroll never leaves a stale template
-      // behind. Best-effort (a missing entry is a no-op), after the bind
-      // so a bind failure keeps the old working set intact.
-      try {
-        await _verifier.remove(
-            faceIdOf(acct.email.toLowerCase(), installId));
-      } catch (_) {}
+      // Gallery is deliberately NOT wiped here: the next successful
+      // enrollFace replaces this faceId's rows anyway (the plugin backend
+      // deletes-then-writes per id), so pre-deleting only destroys a
+      // working template when the user bails before capturing (the
+      // every-run re-scan loop: sameDevice binding, empty gallery). A
+      // failed enroll still cleans its partial rows (see enrollFace), so
+      // no mixed old/new template can survive.
       _keys = kp;
       _faceId = null;
       _restoredRoll = null;
@@ -590,9 +767,127 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
       BleLog.log('CRYPTO',
           'DKey bound pkS=${pkHex.substring(0, 12)}… level=${attestationLevelName(_deviceKey.level)} — key ceremony complete');
     } catch (e) {
+      // Keystore-level failure (NOT StateError — those return above with
+      // their own copy). The common shape here is KeyOperationError
+      // "Failed to generate key pair" with EMPTY details (plugin sends
+      // null) — surface actionable copy instead of the raw jargon; the raw
+      // stays in the log line below.
+      final raw = '$e';
+      final isKeyOp = raw.contains('key_operation_failed') ||
+          raw.contains('Failed to generate key pair');
+      // Native cause lives in the plugin error's `details` (Keystore
+      // exception class + stack), not in `$e` alone — but the plugin sends
+      // null details on this path, so this is usually empty (field proof:
+      // `details=`). The per-attempt class only exists in logcat
+      // (`AttestedSecureKeys generateKey: attempt`); a release app cannot
+      // grant itself READ_LOGS, but it can read its OWN UID lines via the
+      // `keystore_log` channel (dumped first below, before the probe adds
+      // its own lines). Bisect behaviorally as well: same challenge, NO
+      // auth binding. Log whatever we got (truncated, PII-free shapes
+      // only — never key material).
+      var native = '';
+      try {
+        final dyn = e as dynamic;
+        final code = dyn.code?.toString() ?? '';
+        final details = dyn.details?.toString() ?? '';
+        if (code.isNotEmpty || details.isNotEmpty) {
+          native =
+              ' [code=$code details=${details.length > 500 ? '${details.substring(0, 500)}…' : details}]';
+        }
+      } catch (_) {}
+      BleLog.log('CRYPTO', 'SKey/DKey generate failed: $e$native');
+      // Native forensics FIRST (before the probe below adds its own
+      // AttestedSecureKeys lines to the ring): dump this process's
+      // per-attempt `<Class>: <msg>` lines, invisible to Dart by
+      // construction — see registerKeystoreLogChannel in MainActivity.
+      // Own-UID read, no permission, best-effort: empty on iOS/web, on
+      // builds predating the channel, or where exec is restricted.
+      if (isKeyOp && isAndroid && _deviceKey is HwDeviceKey) {
+        try {
+          final forensics = await _dumpKeystoreLogcat()
+              .timeout(const Duration(seconds: 6));
+          if (forensics.isEmpty) {
+            BleLog.log('CRYPTO', 'logcat dump empty/unavailable');
+          } else {
+            for (final line in forensics) {
+              BleLog.log('CRYPTO', 'logcat $line');
+            }
+          }
+        } catch (_) {}
+      }
+      // Bisect probe (production HW path only): replays the SAME keygen
+      // minus the auth binding (same alias family, same attestation
+      // challenge, same trustedEnvironment floor, UserAuthPolicy.none).
+      // Success proves the auth backend is the blocker — field-researched
+      // as Keystore2's LSKF-bound super-key UNINITIALIZED for this user
+      // (SO 78260329: every auth-bound variant fails while no-auth works,
+      // even with lock+biometrics set). Failure proves the keystore/
+      // attestation path itself is broken. Throwaway alias, always
+      // deleted; tightly budgeted so the error path cannot strand the
+      // button.
+      var authBlocker = false;
+      if (isKeyOp &&
+          _deviceKey is HwDeviceKey &&
+          probePkS != null &&
+          probeInstallId != null) {
+        const probeAlias = 'prox.probe.noauth.v1';
+        try {
+          final probeKeys = const AttestedSecureKeys();
+          try {
+            await probeKeys.deleteKey(alias: probeAlias);
+          } catch (_) {}
+          try {
+            await probeKeys
+                .generateKey(
+                  alias: probeAlias,
+                  minSecurityLevel: KeySecurityLevel.trustedEnvironment,
+                  userAuth: UserAuthPolicy.none,
+                  attestationChallenge: HwDeviceKey.enrollmentChallenge(
+                    email: acct.email.toLowerCase(),
+                    installId: probeInstallId,
+                    pkS: probePkS,
+                  ),
+                )
+                .timeout(const Duration(seconds: 20));
+            authBlocker = true;
+            BleLog.log('CRYPTO',
+                'DKey bisect probe (same challenge, no auth) SUCCEEDED — auth backend is the blocker (suspect LSKF uninitialized for this user)');
+          } catch (eProbe) {
+            BleLog.log('CRYPTO',
+                'DKey bisect probe (same challenge, no auth) failed too: $eProbe — keystore/attestation broken, not (only) the auth backend');
+          }
+        } finally {
+          try {
+            await const AttestedSecureKeys().deleteKey(alias: probeAlias);
+          } catch (_) {}
+        }
+      }
+      // Screen-copy honesty rule: only blame a missing lock when the
+      // preflight actually observed one missing (or could not observe).
+      // deviceSecure=true + auth-blocked means the lock IS set and this
+      // phone's KeyMint rejects the policy — saying "set a lock" would be
+      // wrong (field case: Redmi Note 9 Pro Max, Android 12, lock+fp set).
+      final lockSet = preflightSecure == true;
       state = state.copyWith(
-          phase: EnrollPhase.error, message: 'Key generation failed: $e');
-      BleLog.log('CRYPTO', 'SKey/DKey generate failed: $e');
+          phase: EnrollPhase.error,
+          message: isKeyOp
+              ? (authBlocker && lockSet
+                  // Field-researched condition (SO 78260329 + AOSP
+                  // issuetracker 399653576, Google-confirmed): the Keystore2
+                  // LSKF state for this Android user is bad, so EVERY
+                  // auth-bound keygen fails while Settings still shows
+                  // PIN+fingerprint. Android 12 work-profile deletion leaves
+                  // this persistent bad per-user state (fixed for fresh A13+,
+                  // not cleaned by OTA); also seen on Xiaomi/Samsung without
+                  // profiles, sometimes surviving factory reset. No app-side
+                  // policy tweak can work around it (Okta + 3 years of Sentry
+                  // reports found none) — only device-state procedures, none
+                  // guaranteed.
+                  ? 'This is a known Android issue on some Xiaomi/Samsung phones: secure storage rejects the screen lock even though one is set (your account is fine). First remove Second Space/work profile if any and restart, then retry. Still failing? Remove lock + fingerprints, restart, set a fresh PIN, add fingerprint, retry. Last resort: factory reset. Meanwhile ask your professor for manual attendance.'
+                  : authBlocker
+                      ? 'Couldn\u2019t create the device key — this phone has no screen lock set. Set a PIN + fingerprint in Settings \u2192 Security, then tap Generate device key again.'
+                      : 'Couldn\u2019t create the device key in secure hardware — set a screen lock (PIN + fingerprint) in Settings \u2192 Security, then try again. Still failing with a lock set? Send the System log to support.')
+              : 'Key generation failed: $e');
     }
   }
 
@@ -701,13 +996,22 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
     for (var i = 0; i < imagePaths.length; i++) {
       final slot = faceEnrollSlots[i];
       final path = imagePaths[i];
+      // (1)+(2) concurrently: Euler presence and passive liveness are
+      // independent reads of the same still. Both futures start before the
+      // first await, so native detector + scorer overlap instead of adding.
+      // Verdict order is unchanged (pose evaluated first, then liveness) and
+      // fail-closed: a pose refusal abandons the in-flight liveness probe
+      // (errors swallowed — the slot already failed).
+      final poseGate = _poseGate;
+      final poseFuture = poseGate?.readPose(path);
+      final liveFuture = _liveness.detectPassive(path);
       // (1) Euler window + face presence (wired gate only; capture already
       // gated, so a null gate skips — liveness + plugin checks still run).
-      final poseGate = _poseGate;
-      if (poseGate != null) {
+      if (poseFuture != null) {
         try {
-          final reading = await poseGate.readPose(path);
+          final reading = await poseFuture;
           if (reading == null) {
+            unawaited(liveFuture.then((_) {}, onError: (_) {}));
             _slotFail(slot,
                 'The $slot still did not read clearly (no face found) — recapture just that angle in good light, holding still.');
             return;
@@ -715,20 +1019,23 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
           final decision = EnrollPoseWindows.check(
               slot, reading.yaw, reading.pitch, reading.roll);
           if (!decision.ok) {
+            unawaited(liveFuture.then((_) {}, onError: (_) {}));
             _slotFail(slot,
                 'The $slot still missed its angle — ${decision.hint}');
             return;
           }
         } catch (e) {
+          unawaited(liveFuture.then((_) {}, onError: (_) {}));
           _slotFail(slot,
               'The $slot still did not read clearly — recapture just that angle in good light, holding still ($e)');
           return;
         }
       }
       // (2) Passive liveness on THIS still (fail-closed per still).
+      // Awaits the probe started above (already overlapping the pose read).
       LivenessResult live;
       try {
-        live = await _liveness.detectPassive(path);
+        live = await liveFuture;
       } on StateError catch (e) {
         _slotFail(slot, '$e');
         return;
@@ -844,6 +1151,12 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
   /// a different device refuses here (30-day move cooldown with an exact
   /// re-enroll date; manual attendance covers the gap), as does an install
   /// enrolled as another Gmail. Racing devices lose atomically: exactly
+  /// one claim wins the transaction. The save itself is atomic too: the
+  /// face-rescan slot is consumed only by a fully saved enrollment —
+  /// presence confirms BEFORE the claim (a cancel writes nothing), a local
+  /// persist failure after the claim writes the pre-claim server stamp back,
+  /// and a same install+key retry whose server stamp runs ahead of local
+  /// completes the orphaned save instead of eating the cooldown.
   Future<LinkedIdentity?> upload() async {
     // Binding point (claim email + org derive from the account): refuse a
     // draft the session moved under — a stale-account claim must never
@@ -896,7 +1209,16 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
       final isFaceRescan = prevEnrollment != null &&
           prevEnrollment.email.toLowerCase() == email &&
           prevEnrollment.faceId.isNotEmpty;
+      // Forced migration (stale face pipeline) is never quota-gated: the
+      // old template is incomparable with the current model, so refusing
+      // the save would strand the user with an unusable face and no legal
+      // path forward. The save below still stamps the quota, restarting
+      // the window — only voluntary re-scans are throttled.
+      final stalePipeline = prevEnrollment != null &&
+          prevEnrollment.email.toLowerCase() == email &&
+          prevEnrollment.isFaceStale(_verifier.verifierVer);
       if (isFaceRescan &&
+          !stalePipeline &&
           faceRescanBlocked(
               stampMillis: prevEnrollment.lastFaceRescanAtMillis, now: now)) {
         final eligible =
@@ -907,6 +1229,27 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
             phase: EnrollPhase.error,
             message: faceRescanCooldownMessage(eligible));
         return null;
+      }
+      // Explicit presence at identity creation (biometric-or-credential),
+      // BEFORE any server mutation (atomic save): the store itself is
+      // prompt-free, so Save confirms here — once per enrollment, never on
+      // cold start or background paths. The old order claimed first and
+      // prompted at the local persist, so a cancelled prompt consumed the
+      // server face-rescan stamp with nothing saved locally — retry then
+      // hit the 30-day server cooldown for a rescan that never completed.
+      // A cancel now writes nothing anywhere, so retry stays free.
+      try {
+        await _presence.confirm(
+            reason: 'Save enrollment on this device');
+      } on StateError catch (e) {
+        final m = '$e';
+        if (m.contains('Save cancelled') ||
+            m.contains('Could not confirm')) {
+          state = state.copyWith(
+              phase: EnrollPhase.faceDone, message: 'Save failed: $m');
+          return null;
+        }
+        rethrow;
       }
       final pk32 = Uint8List.fromList(kp.publicKey.bytes.sublist(0, 32));
       final pkHex = hexEncode(pk32);
@@ -981,6 +1324,22 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
       // an install enrolled as another Gmail, refuses before anything is
       // stored locally (false-attendance enrollments stop here).
       final cloud = _cloud;
+      // Server face stamp for the claim doc (clear-data fix): local default
+      // here (first enrollment 0, rescan now); the online branch upgrades a
+      // clear-data reinstall (no local prev, binding exists) to now so the
+      // server persists the quota even when local was wiped.
+      var claimFaceStamp = (isFaceRescan || stalePipeline)
+          ? nowMillis
+          : (prevEnrollment != null &&
+                  prevEnrollment.email.toLowerCase() == email
+              ? prevEnrollment.lastFaceRescanAtMillis
+              : 0);
+      // Pre-claim server face stamp + the filed claim doc (atomic-save
+      // revert): when the local persist below fails AFTER the claim filed,
+      // the stamp is written back so the slot is not consumed by a save
+      // that never completed. Null/unadvanced = nothing to free.
+      var preclaimServerStamp = 0;
+      StudentDeviceDoc? filedDoc;
       if (cloud != null && cloud.available) {
         var online = false;
         try {
@@ -1012,6 +1371,20 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
         // refusal path). Own-doc denied → genuine rules problem → deploy
         // hint verbatim. Unknown read failures skip the pre-claim and the
         // transaction below decides, exactly as before.
+        //
+        // Same-phone reclaim evidence (see device_hardware_id.dart): fetch
+        // the stable phone id BEFORE the verdict — a same-phone reinstall
+        // (new installId, same ANDROID_ID/identifierForVendor) must
+        // evaluate to instant allowedMove here, not the misleading
+        // "enrolled on another device" cooldown refusal. Without this the
+        // transaction (which does receive deviceId) is never reached.
+        // Fail-soft '' = pre-reclaim behavior. Logged prefix-only.
+        // Injectable source (HardwareDeviceIds.source): the real read
+        // awaits native channels that never answer in widget tests.
+        var preclaimDeviceId = '';
+        try {
+          preclaimDeviceId = await HardwareDeviceIds.source();
+        } catch (_) {}
         var skipPreclaim = false;
         StudentDeviceDoc? preBinding;
         try {
@@ -1026,6 +1399,11 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
         } catch (_) {
           skipPreclaim = true;
         }
+        // Snapshot for the atomic-save revert below: the server stamp this
+        // claim would overwrite. A local-persist failure after a stamp-
+        // advancing claim writes this value back (same-device free), so the
+        // slot survives a save that never completed.
+        preclaimServerStamp = preBinding?.lastFaceRescanAtMillis ?? 0;
         if (!skipPreclaim) {
           var installDenied = false;
           String? preInstall;
@@ -1041,20 +1419,92 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
             skipPreclaim = true;
           }
           if (!skipPreclaim) {
-            final preVerdict = evaluateStudentClaim(
+            final preVerdict = evaluateStudentClaimWithEvidence(
                 localInstallId: installId,
                 binding: preBinding,
                 installEmail: preInstall,
-                email: email);
-            final effective = installDenied && preVerdict.ok
-                ? const StudentClaimResult(StudentClaim.installConflict)
-                : preVerdict;
-            if (!effective.ok) {
+                email: email,
+                localDeviceId: preclaimDeviceId,
+                installDenied: installDenied);
+            if (preVerdict.isReclaim) {
+              BleLog.log('SYNC',
+                  'pre-claim same-phone reclaim (move cooldown skipped)');
+            }
+            if (!preVerdict.ok) {
               BleLog.log('SYNC', 'device claim refused (see screen message)');
+              logCooldownFacts(
+                  verdict: preVerdict,
+                  localInstallId: installId,
+                  binding: preBinding,
+                  localDeviceId: preclaimDeviceId);
               state = state.copyWith(
                   phase: EnrollPhase.error,
-                  message: studentClaimMessage(effective, preBinding));
+                  message: studentClaimMessage(preVerdict, preBinding));
               return null;
+            }
+            // Server face quota (clear-data fix): the local stamp alone is
+            // wiped by reinstall/clear-data, so enforce max(local, binding).
+            // A binding with a recent stamp blocks even when local says
+            // first enrollment (prev wiped). Zero (never rescanned,
+            // incl. pre-upgrade) always allows once, then stamps.
+            if (preBinding != null) {
+              final prev = prevEnrollment;
+              final sameAccount = prev != null &&
+                  prev.email.toLowerCase() == email;
+              final localStamp =
+                  sameAccount ? prev.lastFaceRescanAtMillis : 0;
+              final effectiveStamp =
+                  localStamp > preBinding.lastFaceRescanAtMillis
+                      ? localStamp
+                      : preBinding.lastFaceRescanAtMillis;
+              // Any upload with an existing binding replaces the template
+              // (enrollFace always produced a fresh faceId above), so this
+              // runs even when local says first (clear-data case). A stale
+              // local pipeline (forced migration) skips the block but
+              // still stamps below — same exemption as the local gate.
+              //
+              // Orphaned-stamp completion (atomic-save healing): when THIS
+              // install filed the server stamp with THIS key but the local
+              // save never landed (cancelled prompt / store failure under
+              // the old order, crash in between), the server stamp runs
+              // ahead of local. That stamp is not a completed rescan —
+              // finishing the pending save must stay allowed, or one
+              // cancelled prompt strands retry behind the full cooldown.
+              // Narrow by construction: same install AND same key (a fresh
+              // ceremony is a new attempt, correctly gated), local strictly
+              // behind (a completed save converges local ≥ server). A
+              // surgical local-only wipe cannot forge it (installId lives
+              // in the same wiped storage; root is refused by the integrity
+              // gate). Clear-data reinstalls (new installId) stay blocked.
+              final orphanCompletion = !stalePipeline &&
+                  preBinding.installId.isNotEmpty &&
+                  preBinding.installId == installId &&
+                  preBinding.pkHex.isNotEmpty &&
+                  preBinding.pkHex.toLowerCase() == pkHex.toLowerCase() &&
+                  localStamp < preBinding.lastFaceRescanAtMillis &&
+                  faceRescanBlocked(
+                      stampMillis: effectiveStamp, now: now);
+              if (!stalePipeline &&
+                  !orphanCompletion &&
+                  faceRescanBlocked(
+                      stampMillis: effectiveStamp, now: now)) {
+                final eligible =
+                    faceRescanEligibleAt(effectiveStamp);
+                BleLog.log('FACE',
+                    'face rescan refused (server cooldown until ${dateIsoOf(eligible)})');
+                state = state.copyWith(
+                    phase: EnrollPhase.error,
+                    message: faceRescanCooldownMessage(eligible));
+                return null;
+              }
+              if (orphanCompletion) {
+                BleLog.log('FACE',
+                    'face rescan orphan completion (same device+key, server stamp ahead — finishing pending save)');
+              }
+              // This save replaces the template (fresh faceId above), so
+              // stamp the server quota now — including the clear-data case
+              // where local said first (prev wiped, binding exists).
+              claimFaceStamp = nowMillis;
             }
           }
         }
@@ -1078,9 +1528,9 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
         // server verdict stays final; this mirrors its gate exactly.
         // HW keys only: Fake/Software keys carry synthetic chains with no
         // verifiable HW attestation (tests + blocked paths) — the server
-        // stays the authority there.
+        // stays the authority there. Off-main-thread (BigInt math).
         if (_deviceKey is HwDeviceKey) {
-          final chainCheck = checkAttestationChain(
+          final chainCheck = await checkAttestationChainIsolate(
             chainHex: chainDERHex,
             attestationLevel: attestationLevelName(_deviceKey.level),
             emailLower: email,
@@ -1105,43 +1555,50 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
           // a same-phone reinstall presents the stored deviceId and skips
           // the 30-day move cooldown — Gmail auth + fresh face + fresh HW
           // key still gate the claim, and the server re-checks the match.
-          final hardwareDeviceId = await getStableHardwareDeviceId();
+          // Reuses the pre-claim fetch above so verdict and transaction
+          // always see the same id.
+          final hardwareDeviceId = preclaimDeviceId;
+          // Named (not inline) so the atomic-save revert below can write
+          // the pre-claim stamp back over this exact binding when the local
+          // persist fails after the claim filed.
+          final claimDoc = StudentDeviceDoc(
+              email: email,
+              uid: acct.uid,
+              pkHex: pkHex,
+              name: name,
+              roll: roll,
+              modelVer: _verifier.verifierVer,
+              installId: installId,
+              platform: _platformName(),
+              org: org,
+              deviceId: hardwareDeviceId,
+              pkDHex: hexEncode(pkDRaw),
+              attestationLevel:
+                  attestationLevelName(_deviceKey.level),
+              attestedAtMillis: _deviceKey.attestedAt
+                  .toUtc()
+                  .millisecondsSinceEpoch,
+              attestedUntilMillis: _deviceKey.attestedUntil
+                  .toUtc()
+                  .millisecondsSinceEpoch,
+              // Security §7: HW chain (leaf-first DER hex) + liveness
+              // pipeline tag. integrityFlag is the advisory
+              // verdict.flagForMarking ('' clean — the fresh
+              // pre-claim gate above throws on tainted, so a filed
+              // claim always carries clean; the host still treats the
+              // flag as advisory, never auto-absent). The livenessVer
+              // tag names the pipeline that MEASURED the centre still
+              // ([enrollFace] gates on it before the gallery write —
+              // fail-closed, same idiom as marking).
+              attestationChain: chainDERHex,
+              livenessVer: kLivenessVer,
+              integrityFlag: enrollIntegrityFlag,
+              appAttestRawHex: appAttestRawHex,
+              appAttestCredKeyHex: appAttestCredKeyHex,
+              lastFaceRescanAtMillis: claimFaceStamp);
           final outcome = await cloud.claimStudentDevice(
-              doc: StudentDeviceDoc(
-                  email: email,
-                  uid: acct.uid,
-                  pkHex: pkHex,
-                  name: name,
-                  roll: roll,
-                  modelVer: _verifier.verifierVer,
-                  installId: installId,
-                  platform: _platformName(),
-                  org: org,
-                  deviceId: hardwareDeviceId,
-                  pkDHex: hexEncode(pkDRaw),
-                  attestationLevel:
-                      attestationLevelName(_deviceKey.level),
-                  attestedAtMillis: _deviceKey.attestedAt
-                      .toUtc()
-                      .millisecondsSinceEpoch,
-                  attestedUntilMillis: _deviceKey.attestedUntil
-                      .toUtc()
-                      .millisecondsSinceEpoch,
-                  // Security §7: HW chain (leaf-first DER hex) + liveness
-                  // pipeline tag. integrityFlag is the advisory
-                  // verdict.flagForMarking ('' clean — the fresh
-                  // pre-claim gate above throws on tainted, so a filed
-                  // claim always carries clean; the host still treats the
-                  // flag as advisory, never auto-absent). The livenessVer
-                  // tag names the pipeline that MEASURED the centre still
-                  // ([enrollFace] gates on it before the gallery write —
-                  // fail-closed, same idiom as marking).
-                  attestationChain: chainDERHex,
-                  livenessVer: kLivenessVer,
-                  integrityFlag: enrollIntegrityFlag,
-                  appAttestRawHex: appAttestRawHex,
-                  appAttestCredKeyHex: appAttestCredKeyHex),
-              installId: installId);
+              doc: claimDoc, installId: installId);
+          filedDoc = claimDoc;
           BleLog.log('SYNC',
               'device claim ok (${outcome.isFirst ? 'first bind' : outcome.isMove ? (outcome.isReclaim ? 'same-phone reclaim' : 'device move') : 'same device'})');
         } on StateError catch (e) {
@@ -1179,34 +1636,69 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
       // Rescan stamp: a successful template replacement stamps now; a
       // first enrollment preserves any same-account stamp (normally 0) and
       // a different account starts at 0. Failed saves return above, so they
-      // never stamp. Old template handling otherwise unchanged.
-      final rescanStampMillis = isFaceRescan
-          ? nowMillis
-          : (prevEnrollment != null &&
-                  prevEnrollment.email.toLowerCase() == email
-              ? prevEnrollment.lastFaceRescanAtMillis
-              : 0);
+      // never stamp. [claimFaceStamp] already carries the server-aware
+      // value (clear-data reinstall upgrades to now via the binding above);
+      // reuse it so local and server agree.
+      final rescanStampMillis = claimFaceStamp;
       // Sealed-only (security §2 F1 fix): `sealedKeyHex + pkDHex +
       // chainDERHex` only — no raw-seed field exists.
-      await _store.writeEnrollment(StoredEnrollment(
-        email: email,
-        name: name,
-        roll: roll,
-        pkHex: pkHex,
-        sealedKeyHex: hexEncode(sealed),
-        chainDERHex: chainDERHex,
-        appAttestRawHex: appAttestRawHex,
-        appAttestCredKeyHex: appAttestCredKeyHex,
-        faceId: faceId,
-        enrolledAt: now,
-        verifierVer: _verifier.verifierVer,
-        org: org,
-        pkDHex: hexEncode(pkDRaw),
-        attestationLevel: attestationLevelName(_deviceKey.level),
-        attestedAt: _deviceKey.attestedAt,
-        attestedUntil: _deviceKey.attestedUntil,
-        lastFaceRescanAtMillis: rescanStampMillis,
-      ));
+      // Local-persist failure (secure-store unavailable): the online claim
+      // above may already have filed and consumed the server face stamp,
+      // so the stamp is written back first (best-effort same-device claim)
+      // and the controller stays on faceDone (Save enabled, capture kept)
+      // with the honest copy — never drops to error/"capture pending",
+      // which would strand retry behind another face scan. Presence itself
+      // cannot fail here (it confirmed before the claim above).
+      try {
+        await _store.writeEnrollment(StoredEnrollment(
+          email: email,
+          name: name,
+          roll: roll,
+          pkHex: pkHex,
+          sealedKeyHex: hexEncode(sealed),
+          chainDERHex: chainDERHex,
+          appAttestRawHex: appAttestRawHex,
+          appAttestCredKeyHex: appAttestCredKeyHex,
+          faceId: faceId,
+          enrolledAt: now,
+          verifierVer: _verifier.verifierVer,
+          org: org,
+          pkDHex: hexEncode(pkDRaw),
+          attestationLevel: attestationLevelName(_deviceKey.level),
+          attestedAt: _deviceKey.attestedAt,
+          attestedUntil: _deviceKey.attestedUntil,
+          lastFaceRescanAtMillis: rescanStampMillis,
+        ));
+      } on StateError catch (e) {
+        await _revertClaimFaceStamp(
+          cloud: _cloud,
+          filedDoc: filedDoc,
+          installId: installId,
+          filedStamp: claimFaceStamp,
+          preStamp: preclaimServerStamp,
+        );
+        final m = '$e';
+        // faceDone stays (Save enabled, capture visibly kept) for persist
+        // failures — never drop to error/"capture pending", which would
+        // strand retry behind another face scan.
+        if (m.contains('Secure storage rejected the save') ||
+            m.contains('Save cancelled') ||
+            m.contains('Could not confirm')) {
+          state = state.copyWith(
+              phase: EnrollPhase.faceDone, message: 'Save failed: $m');
+          return null;
+        }
+        rethrow;
+      } catch (_) {
+        await _revertClaimFaceStamp(
+          cloud: _cloud,
+          filedDoc: filedDoc,
+          installId: installId,
+          filedStamp: claimFaceStamp,
+          preStamp: preclaimServerStamp,
+        );
+        rethrow;
+      }
       state = state.copyWith(
           phase: EnrollPhase.uploaded, message: '', attestationDebug: '');
       return LinkedIdentity(name: name, gmail: email, roll: roll, org: org);
@@ -1214,6 +1706,57 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
       state = state.copyWith(
           phase: EnrollPhase.error, message: 'Save failed: $e');
       return null;
+    }
+  }
+
+  /// Best-effort face-stamp rollback for the atomic save (see [upload]):
+  /// when the local persist fails AFTER the claim filed with an advanced
+  /// stamp, the pre-claim stamp is written back over the same binding so
+  /// retry is not charged a 30-day cooldown for a save that never
+  /// completed. No-op when nothing was filed or the stamp did not advance
+  /// (first binds file 0). Same-device by construction (the claim just
+  /// bound this install), so the verdict passes; any failure here is
+  /// logged, never thrown — the orphan-completion allowance in [upload]
+  /// still heals a missed revert on retry.
+  Future<void> _revertClaimFaceStamp({
+    required CloudSync? cloud,
+    required StudentDeviceDoc? filedDoc,
+    required String installId,
+    required int filedStamp,
+    required int preStamp,
+  }) async {
+    if (cloud == null || filedDoc == null || filedStamp == preStamp) return;
+    try {
+      await cloud.claimStudentDevice(
+        doc: StudentDeviceDoc(
+          email: filedDoc.email,
+          uid: filedDoc.uid,
+          pkHex: filedDoc.pkHex,
+          name: filedDoc.name,
+          roll: filedDoc.roll,
+          modelVer: filedDoc.modelVer,
+          installId: filedDoc.installId,
+          platform: filedDoc.platform,
+          org: filedDoc.org,
+          deviceId: filedDoc.deviceId,
+          pkDHex: filedDoc.pkDHex,
+          attestationLevel: filedDoc.attestationLevel,
+          attestedAtMillis: filedDoc.attestedAtMillis,
+          attestedUntilMillis: filedDoc.attestedUntilMillis,
+          attestationChain: List<String>.of(filedDoc.attestationChain),
+          livenessVer: filedDoc.livenessVer,
+          integrityFlag: filedDoc.integrityFlag,
+          appAttestRawHex: filedDoc.appAttestRawHex,
+          appAttestCredKeyHex: filedDoc.appAttestCredKeyHex,
+          lastFaceRescanAtMillis: preStamp,
+        ),
+        installId: installId,
+      );
+      BleLog.log(
+          'SYNC', 'face-stamp revert ok (local save failed — slot freed)');
+    } catch (e) {
+      BleLog.log('SYNC',
+          'face-stamp revert failed ($e) — retry may hit cooldown');
     }
   }
 
@@ -1296,19 +1839,15 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
   }
 
   /// Explicit re-scan (restored users, changed appearance): keeps the
-  /// device key, clears the in-memory face. The stored faceId on disk is
-  /// untouched (attendance still works via the linked identity until the
-  /// new capture validates), but this screen cannot save the OLD face
-  /// after a rescan starts — Save stays blocked until the new capture
-  /// validates.
+  /// device key, clears the in-memory face. Gallery + stored doc are
+  /// untouched until the new capture validates (the next successful
+  /// enrollFace replaces this faceId's rows), so backing out keeps
+  /// attendance working — but this screen cannot save the OLD face after
+  /// a rescan starts: Save stays blocked until the new capture validates.
+  /// A failed enroll still cleans its partial rows (see enrollFace), so no
+  /// mixed old/new template can survive.
   Future<void> restartFace() async {
-    final old = _faceId;
     _faceId = null;
-    if (old != null) {
-      try {
-        await _verifier.remove(old);
-      } catch (_) {}
-    }
     state = state.copyWith(
         phase: EnrollPhase.keyReady,
         faceScore: 0,
@@ -1324,6 +1863,20 @@ class EnrollmentController extends StateNotifier<EnrollmentState> {
         ? (_faceId != null ? EnrollPhase.faceDone : EnrollPhase.keyReady)
         : (state.account != null ? EnrollPhase.signedIn : EnrollPhase.signedOut);
     state = state.copyWith(phase: back, message: '', attestationDebug: '');
+  }
+}
+
+/// Best-effort dump of this process's AttestedSecureKeys logcat lines via
+/// the MainActivity `keystore_log` channel. Empty on non-Android, on builds
+/// predating the channel, or where exec is restricted — never throws, so the
+/// enrollment error path can always call it unconditionally-guarded.
+Future<List<String>> _dumpKeystoreLogcat() async {
+  try {
+    const ch = MethodChannel('org.iitbhilai.proximity/keystore_log');
+    final lines = await ch.invokeListMethod<String>('dumpKeystoreLog');
+    return lines ?? const <String>[];
+  } catch (_) {
+    return const <String>[];
   }
 }
 

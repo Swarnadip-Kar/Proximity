@@ -11,9 +11,12 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:proximity_app/core/sync/device_hardware_id.dart';
+
 import 'package:proximity_app/core/auth.dart';
 import 'package:proximity_app/core/device_store.dart';
 import 'package:proximity_app/core/enrollment.dart';
+import 'package:proximity_app/core/security/user_presence.dart';
 import 'package:proximity_app/core/security/integrity.dart';
 import 'package:proximity_app/core/sync/claim.dart';
 import 'package:proximity_app/features/setup/enroll_result.dart';
@@ -36,6 +39,7 @@ EnrollmentController _ctl(FakeAuthService auth, InMemoryDeviceStore store,
       store: store,
       verifier: verifier ?? FakeFaceVerifier(),
       deviceKey: FakeDeviceKey(),
+      presenceGate: FakePresenceGate(),
       // enrollFace measures liveness: scripted pass (liveness itself is
       // pinned in enroll_liveness_gate_test.dart).
       livenessGate: FakeLivenessGate(),
@@ -64,6 +68,15 @@ class _CleanProbe implements IntegrityProbe {
 }
 
 void main() {
+  // Hardware id has no native side in tests (and its channel deadlines
+  // freeze under FakeAsync): never touch the real reader here.
+  setUp(() {
+    HardwareDeviceIds.source = () async => '';
+  });
+  tearDown(() {
+    HardwareDeviceIds.source = getStableHardwareDeviceId;
+  });
+
   group('stale account invalidation', () {
     test('switch-account rebuilds the draft from the current account',
         () async {
@@ -132,12 +145,13 @@ void main() {
       expect(await store.readEnrollment(), isNull);
     });
 
-    test('re-enroll purges the previous gallery template (replace, not pile)',
+    test('re-key preserves gallery; enroll replaces (no pile, no pre-wipe)',
         () async {
-      // Old keys purge on re-enroll: the HW key replaces under the same
-      // alias (plugin deletes first), the SKey swaps in memory + sealed doc
-      // overwrites at upload, and generateKey drops the previous gallery
-      // template so a stale face never survives a key rotation.
+      // Bail-out safety: rotating keys must not delete the working gallery
+      // template — replacement happens inside enroll (the plugin backend
+      // deletes-then-writes per faceId), so a rotation without a follow-up
+      // capture leaves the old template working instead of an empty
+      // gallery. A stale face still cannot pile: enroll overwrites the id.
       final auth = FakeAuthService(_a);
       final store = InMemoryDeviceStore();
       final verifier = FakeFaceVerifier();
@@ -146,6 +160,7 @@ void main() {
         store: store,
         verifier: verifier,
         deviceKey: FakeDeviceKey(),
+        presenceGate: FakePresenceGate(),
         livenessGate: FakeLivenessGate(),
       );
       await ctl.signIn();
@@ -154,12 +169,19 @@ void main() {
       expect(ctl.state.phase, EnrollPhase.keyReady);
       final installId = await getOrCreateInstallId(store);
       final faceId = faceIdOf('a@gmail.com', installId);
-      expect(verifier.calls, contains('remove:$faceId'));
-      // Second rotation purges again (idempotent, never piles templates).
+      expect(
+          verifier.calls.where((c) => c.startsWith('remove:')), isEmpty,
+          reason: 'generateKey must not pre-wipe the gallery');
+      // Second rotation likewise preserves (idempotent, never piles).
       verifier.calls.clear();
       await ctl.generateKey();
       expect(ctl.state.phase, EnrollPhase.keyReady);
-      expect(verifier.calls, contains('remove:$faceId'));
+      expect(
+          verifier.calls.where((c) => c.startsWith('remove:')), isEmpty);
+      // A follow-up capture still enrolls cleanly after rotations.
+      await ctl.enrollFace(_stills);
+      expect(ctl.state.phase, EnrollPhase.faceDone);
+      expect(verifier.calls, contains('enroll:$faceId:5'));
     });
 
     test('sign-out clears the whole draft', () async {

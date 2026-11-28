@@ -198,6 +198,12 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
   // Elapsed open time: the window stays open until Stop (no countdown —
   // slow provers are never stranded by a clock).
   Duration elapsed = Duration.zero;
+  // Notifier driving ONLY the LiveStatusStrip timer label: the old 1s
+  // setState rebuilt the whole IndexedStack (5 tabs) every second.
+  final ValueNotifier<Duration> _elapsedN =
+      ValueNotifier<Duration>(Duration.zero);
+  int _lastPresent = -1;
+  int _lastWaitingN = -1;
   // Frozen elapsed at the last stop: resume re-opens the same round from
   // this value (start = now - banked) instead of zero. Null = no banked
   // value, so fresh rounds (_windowNo+1) still start at zero. Set in the
@@ -262,6 +268,11 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
 
   final _nameCtrl = TextEditingController();
 
+  void _setElapsed(Duration d) {
+    elapsed = d;
+    if (_elapsedN.value != d) _elapsedN.value = d;
+  }
+
   /// Segmented sub-nav (§7.1): the active live sub-tab (0 roster,
   /// 1 waiting, 2 inbox, 3 add, 4 setup). IndexedStack keeps every tab
   /// mounted so mid-lecture state (roster search, waiting list, inbox
@@ -293,6 +304,22 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
   /// with the live tally size so newcomers never shrink it.
   int _historyUnion = 0;
 
+  /// Course roster for the Absent tab (same history union as [_historyUnion],
+  /// with names/rolls — the tab lists who is missing, not just how many).
+  List<RosterEntry> _historyRoster = const [];
+
+  /// Completed sessions of this course before THIS visit (history records
+  /// excluding this visit's own draft record): the `Class N` header shows
+  /// prior + current round so a new session reads Class 10 after 9
+  /// conducted, not Class 1. Display only — round identity and records
+  /// stay visit-scoped.
+  int _priorSessionCount = 0;
+
+  /// Last NIC heal in the idle poll (perf: enumerating interfaces every 2s
+  /// is pure overhead — DHCP changes are rare, so the heal runs at most
+  /// every 30s; an explicit professor pick is never overridden either way).
+  DateTime? _lastIpHeal;
+
   @override
   void initState() {
     super.initState();
@@ -308,7 +335,10 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
   }
 
   /// Loads the history union for the roster absent ceiling (same
-  /// course filter as the overview roster count).
+  /// course filter as the overview roster count) plus the roster itself
+  /// for the Absent tab list — and the completed-session count for the
+  /// cumulative `Class N` header (this visit's own record excluded, so
+  /// the live session never counts itself).
   Future<void> _loadUnion() async {
     try {
       final history = await ref.read(deviceStoreProvider).readHistory();
@@ -318,7 +348,23 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
               (r.courseId.isEmpty && r.classLabel == widget.courseName))
           .toList();
       if (!mounted) return;
-      setState(() => _historyUnion = courseRoster(mine).length);
+      final roster = courseRoster(mine);
+      final rid = _recordId;
+      final prior = rid == null || rid.isEmpty
+          ? mine.length
+          : mine.where((r) => r.id != rid).length;
+      setState(() {
+        _historyUnion = roster.length;
+        _historyRoster = roster;
+        _priorSessionCount = prior;
+      });
+      // Push the cumulative-class base to the live server so the gated
+      // `classNo` students render matches this screen's `Class N` header
+      // (in-visit round + base). Without this the student tile reads the
+      // raw round (R1) while the roster reads R1+base.
+      try {
+        unawaited(ref.read(hostDriverProvider).setClassBase(prior));
+      } catch (_) {}
     } catch (_) {}
   }
 
@@ -398,6 +444,15 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
     // email→pkS map locally whenever online, then hydrate the live server
     // so offline `unknown-pkS` enforcement survives restarts. Best-effort.
     unawaited(_prefetchStudentPins());
+    // Mid-window convergence: a student who re-enrolls mid-class lands on
+    // a stale pin until the next window-start prefetch — the driver's
+    // debounced unknown-pkS hook refreshes in background so the NEXT
+    // rotation marks instead of refusing all session. Cleared with the
+    // driver on teardown (a dead ref touch fails soft inside prefetch).
+    try {
+      ref.read(hostDriverProvider).onUnknownPkSHook =
+          () => unawaited(_prefetchStudentPins());
+    } catch (_) {}
     if (!mounted) return;
     String? warn;
     try {
@@ -415,6 +470,17 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
       _ip = session.hostIp;
       serverLine = session.addressLine;
     });
+    // Cumulative-class base for the FIRST fetch (class-number flash fix):
+    // _loadUnion raced startHosting and its setClassBase no-op'd while the
+    // server was still null — so the first /window served the raw round
+    // (R1 reads `1st Class`) until a later snapshot re-pushed. The server
+    // exists now, so push the already-loaded base; if the union has not
+    // landed yet this pushes 0 and _loadUnion's own push (which runs after,
+    // against the live server) corrects it — either order converges before
+    // the first window opens.
+    try {
+      unawaited(ref.read(hostDriverProvider).setClassBase(_priorSessionCount));
+    } catch (_) {}
     // Announce the setup name field as-is (the announcer reads it live,
     // so a Gmail-defaulted field the professor never typed still airs a
     // name — students see it instead of a bare email). Idempotent: the
@@ -470,19 +536,27 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
       _maybeAutosave();
       // Heal late WiFi DHCP while idling: hosting opened on mobile data or
       // before DHCP completed airs a stale/unreachable IP on FIRST start.
-      // refreshAnnounceIps never overrides an explicit professor pick.
-      try {
-        final driver = ref.read(hostDriverProvider);
-        await driver.refreshAnnounceIps();
-        final cur = driver.announceIp;
-        if (mounted && cur.isNotEmpty && cur != _ip) {
-          final session = _session;
-          setState(() {
-            _ip = cur;
-            if (session != null) serverLine = session.lineFor(cur);
-          });
-        }
-      } catch (_) {}
+      // Throttled to 30s (interface enumeration every 2s is pure
+      // overhead); refreshAnnounceIps never overrides an explicit
+      // professor pick.
+      final healDue = _lastIpHeal == null ||
+          DateTime.now().difference(_lastIpHeal!) >=
+              const Duration(seconds: 30);
+      if (healDue) {
+        _lastIpHeal = DateTime.now();
+        try {
+          final driver = ref.read(hostDriverProvider);
+          await driver.refreshAnnounceIps();
+          final cur = driver.announceIp;
+          if (mounted && cur.isNotEmpty && cur != _ip) {
+            final session = _session;
+            setState(() {
+              _ip = cur;
+              if (session != null) serverLine = session.lineFor(cur);
+            });
+          }
+        } catch (_) {}
+      }
       // Rebuild only when something actually changed — an
       // unconditional setState here rebuilt the whole list every 2s
       // (scroll jank on big classes). The manual delta refreshes the
@@ -491,13 +565,44 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
       // `features/live/manual_inbox.dart`).
       final waitingChanged = _logWaitingDelta();
       final manualChanged = _logManualDelta();
-      if (waitingChanged || manualChanged) setState(() {});
+      final tallyChanged = _logTallyDelta();
+      final dupChanged = _logDupDelta();
+      if (waitingChanged || manualChanged || tallyChanged || dupChanged) {
+        setState(() {});
+      }
     });
     if (widget.autoStart) _startNext();
   }
 
   Set<String> _prevWaiting = {};
   Set<String> _prevManual = {};
+  String _prevTallyFp = '';
+
+  /// Dup-group delta (roster live-update fix, rebuild trigger only): new
+  /// duplicate-face flags arrive via [HostDriver.dupGroups], not the tally —
+  /// so a flag planted on an unmarked peer (no tally row to flip) never
+  /// moved the tally fingerprint and the red card stayed invisible until
+  /// the next count change. Compares a sorted groups fingerprint and stays
+  /// silent. Orchestration untouched.
+  String _prevDupFp = '';
+  bool _logDupDelta() {
+    String cur = '';
+    try {
+      final g = _driver?.dupGroups ?? const <String, Set<String>>{};
+      final keys = g.keys.toList()..sort();
+      final sb = StringBuffer();
+      for (final k in keys) {
+        final peers = g[k]!.toList()..sort();
+        sb.write('$k:${peers.join(',')};');
+      }
+      cur = sb.toString();
+    } catch (_) {
+      return false;
+    }
+    final changed = cur != _prevDupFp;
+    _prevDupFp = cur;
+    return changed;
+  }
 
   /// Logs waiting-room joins/leaves (student entered or backed out) so the
   /// count changes are visible in the system log, not just the list.
@@ -519,6 +624,25 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
       BleLog.log(ProxLogTags.lan, 'waiting -$e left (${cur.length} waiting)');
     }
     return joined.isNotEmpty || left.isNotEmpty;
+  }
+
+  /// Tally-content delta (roster live-update fix, rebuild trigger only):
+  /// the window tick previously watched present/waiting counts alone, so
+  /// in-place row flips (unverified→verified clears faceFlag with no
+  /// count move) never refreshed the pill until a manual refresh.
+  /// Compares [TallyStore.contentFingerprint] (wins, flags, names) and
+  /// stays silent — arrivals render, decided rows still clear via the
+  /// existing decide paths. Orchestration untouched.
+  bool _logTallyDelta() {
+    String cur = '';
+    try {
+      cur = tally.contentFingerprint;
+    } catch (_) {
+      return false;
+    }
+    final changed = cur != _prevTallyFp;
+    _prevTallyFp = cur;
+    return changed;
   }
 
   /// Manual-arrival delta (inbox live-update fix, rebuild trigger only):
@@ -593,7 +717,8 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
 
   /// Archives an autosaved draft to class history under its own record
   /// id/date (this is the "auto-save that session as attendance marked"
-  /// path). No-op when nothing was ever marked.
+  /// path). No-op when nothing was ever marked (waiting-only joins never
+  /// archive — waiting alone is not attendance).
   Future<void> _archiveDraftAsHistory(Map<String, dynamic> d) async {
     try {
       final windows = _boolMaps(d['windows']);
@@ -605,7 +730,7 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
           rolls: _stringMap(d['rolls']),
           windowNos: _intList(d['windowNos'], windows.length),
         );
-      if (tally.size == 0) return;
+      if (tally.rosterCount == 0) return;
       final now = DateTime.now();
       await ref.read(deviceStoreProvider).upsertHistory(
             tally.toClassRecord(
@@ -617,7 +742,7 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
             ),
           );
       BleLog.log(
-          ProxLogTags.sync, 'draft archived to history (${tally.size} marked)');
+          ProxLogTags.sync, 'draft archived to history (${tally.rosterCount} marked)');
     } catch (_) {}
   }
 
@@ -649,8 +774,16 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
       _lastSavedSig = '';
       // Restored drafts resume idle: no frozen stop to continue from.
       _bankedElapsed = null;
-      elapsed = Duration.zero;
+      _setElapsed(Duration.zero);
     });
+    // The fresh server starts at round 0 while the draft resumes at N —
+    // sync it (restoreTally already syncs the tally max, this covers the
+    // _windowNo rewind) and recount the base with the restored record id
+    // excluded so the gated `classNo` matches the header at once.
+    try {
+      unawaited(ref.read(hostDriverProvider).syncWindowNo(windowNo));
+    } catch (_) {}
+    unawaited(_loadUnion());
     _maybeAutosave();
   }
 
@@ -690,7 +823,7 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
   }
 
   String _draftSig() =>
-      '$_windowNo|${tally.windowsAsMaps}|${tally.size}|${tally.confirmedCount}';
+      '$_windowNo|${tally.windowsAsMaps}|${tally.rosterCount}|${tally.confirmedCount}';
 
   Map<String, dynamic> _draftJson() {
     // Crash-safe R1: the live-open round is never noted in-memory (so the
@@ -734,11 +867,13 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
 
   /// Writes the draft when marks are absent entirely it clears any stale
   /// draft instead, so untouched courses never show a resume banner.
+  /// Waiting-only joins never create a draft — waiting alone is not
+  /// attendance and must not offer a resume.
   Future<void> _saveDraft() async {
     if (!hosting) return;
     try {
       final store = ref.read(deviceStoreProvider);
-      if (tally.size == 0 && _windowNo == 0) {
+      if (tally.rosterCount == 0 && _windowNo == 0) {
         await store.clearSession(widget.courseName);
       } else {
         await store.writeSession(widget.courseName, _draftJson());
@@ -769,6 +904,9 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
     try {
       ref.read(hostDriverProvider).tally.clear();
     } catch (_) {}
+    try {
+      unawaited(ref.read(hostDriverProvider).syncWindowNo(0));
+    } catch (_) {}
     if (!mounted) return;
     setState(() {
       _windowNo = 0;
@@ -776,7 +914,7 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
       _draftDateIso = null;
       _lastSavedSig = '';
       _bankedElapsed = null;
-      elapsed = Duration.zero;
+      _setElapsed(Duration.zero);
     });
   }
 
@@ -806,6 +944,7 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
   void dispose() {
     _t?.cancel();
     _idlePoll?.cancel();
+    _elapsedN.dispose();
     _nameCtrl.dispose();
     _scrollCtrl.dispose();
     _setWake(false);
@@ -818,7 +957,7 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
     // the autosave may not have flushed yet (abnormal teardown without
     // back-nav); the awaited _leave save + per-round snapshots own the
     // normal path. (Ports still close unconditionally below — req 7.)
-    if (tally.size > 0) _saveDraft();
+    if (tally.rosterCount > 0) _saveDraft();
     try {
       ref.read(hostDriverProvider).endHosting();
     } catch (_) {}
@@ -889,7 +1028,9 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
     if (_leaving) return;
     _leaving = true;
     try {
-      await _teardown();
+      // Bounded: a wedged radio stop or a hanging draft save must delay
+      // back-nav, never wedge it (the reported stuck live screen).
+      await _teardown().timeout(const Duration(seconds: 10));
     } catch (_) {}
     if (mounted) {
       _bypass = true;
@@ -953,7 +1094,7 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
     setState(() {
       live = true;
       _windowNo = windowNo;
-      elapsed = startElapsed;
+      _setElapsed(startElapsed);
       serverError = null;
       _session = session;
       _ip = session.hostIp;
@@ -967,10 +1108,32 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
         return;
       }
       _maybeAutosave();
-      _logWaitingDelta();
       // Elapsed-up only: nothing auto-closes. Stop ends acceptance
-      // (after a short grace for proofs already on the wire).
-      setState(() => elapsed += const Duration(seconds: 1));
+      // (after a short grace for proofs already on the wire). The timer
+      // label updates via _elapsedN (no full rebuild); the roster
+      // rebuilds when present/waiting moved, any row's content did
+      // (tally fingerprint — unverified→verified flips no count), or
+      // dup flags did (groups fingerprint — unmarked-peer flags move
+      // no tally field).
+      _setElapsed(elapsed + const Duration(seconds: 1));
+      final waitingChanged = _logWaitingDelta();
+      final tallyChanged = _logTallyDelta();
+      final dupChanged = _logDupDelta();
+      int presentNow = 0;
+      int waitingNow = 0;
+      try {
+        presentNow = tally.confirmedCount;
+        waitingNow = _driver?.waitingCount ?? 0;
+      } catch (_) {}
+      if (waitingChanged ||
+          tallyChanged ||
+          dupChanged ||
+          presentNow != _lastPresent ||
+          waitingNow != _lastWaitingN) {
+        _lastPresent = presentNow;
+        _lastWaitingN = waitingNow;
+        if (mounted) setState(() {});
+      }
     });
   }
 
@@ -1054,8 +1217,19 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
         _draftDateIso = null;
         _lastSavedSig = '';
         _bankedElapsed = null;
-        elapsed = Duration.zero;
+        _setElapsed(Duration.zero);
+        // Defense-in-depth: the `live` guard at entry (line 1006)
+        // rejects `live == true`, but a racing stop-window that hasn't
+        // completed setState yet could leave it stale. Explicit false
+        // ensures the dock shows Start (windowNo==0 + !live + hosting).
+        live = false;
       });
+      // Rewind the live server too — or idle gated `classNo` keeps reading
+      // the discarded round while the header returns to Start.
+      try {
+        unawaited(ref.read(hostDriverProvider).syncWindowNo(0));
+      } catch (_) {}
+      unawaited(_loadUnion());
       bumpLiveHistoryTick();
       return;
     }
@@ -1068,7 +1242,11 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
     // No round to resume from anymore: drop the frozen elapsed so the
     // next fresh Start begins at zero.
     _bankedElapsed = null;
-    elapsed = Duration.zero;
+    _setElapsed(Duration.zero);
+    // Keep the gated `classNo` in step with the rewind above.
+    try {
+      unawaited(ref.read(hostDriverProvider).syncWindowNo(_windowNo));
+    } catch (_) {}
     await _saveDraft();
     await _saveSnapshot();
     if (mounted) setState(() {});
@@ -1132,11 +1310,12 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
       _recordOrg = null;
       _bankedElapsed = null;
       // Shared tail: awaited endHosting via _teardown (save:false — the
-      // draft was cleared above and must not be rewritten). A teardown
-      // throw stays caught and the pop still proceeds (uniform with
-      // _leave; previously an endHosting throw surfaced serverError and
-      // kept the screen mounted).
-      await _teardown(save: false);
+      // draft was cleared above and must not be rewritten). Bounded like
+      // _leave: a hang still lands on the retryable catch below instead of
+      // stranding the screen. A teardown throw stays caught and the pop
+      // still proceeds (uniform with _leave; previously an endHosting
+      // throw surfaced serverError and kept the screen mounted).
+      await _teardown(save: false).timeout(const Duration(seconds: 10));
       if (mounted) {
         _bypass = true;
         Navigator.of(context).pop();
@@ -1153,11 +1332,12 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
   /// Upserts the finished-so-far tally into on-device class history under
   /// this visit's stable record id: every round rewrites the SAME record,
   /// so un-closed sessions still leave data and later rounds update it.
-  /// Skipped while nothing is marked (no empty records in history).
+  /// Skipped while nothing is marked (no empty records in history —
+  /// waiting-only joins never snapshot).
   /// The SyncEngine post-live-save hook durably queues + best-effort
   /// pushes (professors, online) — local data never waits on it.
   Future<void> _saveSnapshot([String? dateIso]) async {
-    if (tally.size == 0) return;
+    if (tally.rosterCount == 0) return;
     ClassRecord? record;
     try {
       final now = DateTime.now();
@@ -1193,6 +1373,10 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
           'snapshot upserted ${rec.id} (${tally.confirmedCount} present)');
       await syncEngine.noteLocalSave(
           store: store, cloud: cloud, prof: prof, record: rec);
+      // This visit's record just landed in history: recount prior
+      // sessions with the new record excluded (see _loadUnion) so the
+      // header stays cumulative without ever counting itself.
+      unawaited(_loadUnion());
     } catch (_) {}
   }
 
@@ -1411,11 +1595,14 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
                 Padding(
                   padding: const EdgeInsets.fromLTRB(
                       ProxSpacing.screenMargin, 12, ProxSpacing.screenMargin, 0),
-                  child: LiveStatusStrip(
-                    live: live,
-                    elapsed: elapsed,
-                    present: present,
-                    waiting: waiting,
+                  child: ValueListenableBuilder<Duration>(
+                    valueListenable: _elapsedN,
+                    builder: (_, tick, __) => LiveStatusStrip(
+                      live: live,
+                      elapsed: tick,
+                      present: present,
+                      waiting: waiting,
+                    ),
                   ),
                 ),
                 if (_resumed)
@@ -1474,6 +1661,9 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
                           onRemoveStudent: _removeStudent,
                           includeWaiting: false,
                           rosterTotal: _historyUnion,
+                          roster: _historyRoster,
+                          liveWindowNo: _windowNo,
+                          sessionOffset: _priorSessionCount,
                         ),
                       ),
                       // 1 — Waiting only: parked joiners for the next window.
@@ -1598,11 +1788,13 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
               bottom: ProxSpacing.sm,
               child: SafeArea(
                 top: false,
-                child: LiveFloatingControls(
-                  live: live,
-                  hosting: hosting,
-                  windowNo: _windowNo,
-                  elapsed: elapsed,
+                child: ValueListenableBuilder<Duration>(
+                  valueListenable: _elapsedN,
+                  builder: (_, tick, __) => LiveFloatingControls(
+                    live: live,
+                    hosting: hosting,
+                    windowNo: _windowNo,
+                    elapsed: tick,
                   present: present,
                   waiting: waiting,
                   onStart: _startNext,
@@ -1617,6 +1809,7 @@ class _TakeAttendanceScreenState extends ConsumerState<TakeAttendanceScreen> {
                       _stopEarly().whenComplete(bumpLiveHistoryTick),
                   onEnd: () =>
                       _endAttendance().whenComplete(bumpLiveHistoryTick),
+                ),
                 ),
               ),
             ),

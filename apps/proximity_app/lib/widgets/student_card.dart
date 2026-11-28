@@ -221,6 +221,12 @@ class ProxAvatar extends StatelessWidget {
               width: size,
               height: size,
               fit: BoxFit.cover,
+              // Decode at ~2x display size: full-res Gmail photos decoded
+              // per tile waste megabytes of GPU memory on long lists.
+              cacheWidth: (size * 2).ceil(),
+              cacheHeight: (size * 2).ceil(),
+              filterQuality: FilterQuality.low,
+              gaplessPlayback: true,
               errorBuilder: (_, __, ___) => initials(),
               frameBuilder: (context, child, frame, _) {
                 if (frame == null) return initials();
@@ -298,6 +304,10 @@ class AttendanceRingAvatar extends StatelessWidget {
               width: avatarSize,
               height: avatarSize,
               fit: BoxFit.cover,
+              cacheWidth: (avatarSize * 2).ceil(),
+              cacheHeight: (avatarSize * 2).ceil(),
+              filterQuality: FilterQuality.low,
+              gaplessPlayback: true,
               errorBuilder: (_, __, ___) =>
                   CourseLogo(course: course, size: avatarSize),
               frameBuilder: (context, child, frame, _) {
@@ -415,6 +425,11 @@ class StudentCard extends StatefulWidget {
   /// Null/empty renders exactly as before (bare disc, same metrics).
   final String? avatarCaption;
 
+  /// Second under-disc line below [avatarCaption] (same column, tighter).
+  /// Mark browse tiles show the in-visit round here ("Round 2").
+  /// Null/empty renders exactly as before (single caption, same metrics).
+  final String? avatarSubCaption;
+
   /// False hides the avatar disc (the export page shows date-only rows).
   /// True (every other caller) keeps the classic avatar.
   final bool showAvatar;
@@ -446,6 +461,7 @@ class StudentCard extends StatefulWidget {
     this.showAvatar = true,
     this.isCourse = false,
     this.avatarCaption,
+    this.avatarSubCaption,
   });
 
   @override
@@ -579,10 +595,12 @@ class _StudentCardState extends State<StudentCard> with HoverGrace {
             if (widget.showAvatar)
               SizedBox(
                 // Caption column: fixed width so the ordinal ("12th
-                // Class") fits beside the disc without touching the
-                // title section; the disc stays centered over it. Bare
+                // Class" + "Round 2") fits beside the disc without touching
+                // the title section; the disc stays centered over it. Bare
                 // discs keep the exact legacy width (no content shift).
-                width: (widget.avatarCaption?.trim().isNotEmpty ?? false)
+                width: ((widget.avatarCaption?.trim().isNotEmpty ?? false) ||
+                        (widget.avatarSubCaption?.trim().isNotEmpty ??
+                            false))
                     ? widget.avatarSize + 8
                     : widget.avatarSize,
                 child: Column(
@@ -649,6 +667,18 @@ class _StudentCardState extends State<StudentCard> with HoverGrace {
                       Text(
                         widget.avatarCaption!.trim(),
                         style: ProxType.caption(color: c.contentSecondary),
+                        textAlign: TextAlign.center,
+                        overflow: TextOverflow.ellipsis,
+                        maxLines: 1,
+                      ),
+                    ],
+                    // In-visit round below the ordinal (same column): quieter
+                    // tertiary so the two lines read as one stacked label.
+                    if (widget.avatarSubCaption?.trim().isNotEmpty ??
+                        false) ...[
+                      Text(
+                        widget.avatarSubCaption!.trim(),
+                        style: ProxType.caption(color: c.contentTertiary),
                         textAlign: TextAlign.center,
                         overflow: TextOverflow.ellipsis,
                         maxLines: 1,
@@ -806,6 +836,11 @@ class _CardAvatar extends StatelessWidget {
       child: Image.network(
         url,
         fit: BoxFit.cover,
+        // Unbounded parent: cap decode at avatar scale (≤56dp @2x).
+        cacheWidth: 112,
+        cacheHeight: 112,
+        filterQuality: FilterQuality.low,
+        gaplessPlayback: true,
         errorBuilder: (_, __, ___) => initials(),
         // While loading (or offline-starved), show initials beneath:
         // the frameBuilder fades the photo in over them.

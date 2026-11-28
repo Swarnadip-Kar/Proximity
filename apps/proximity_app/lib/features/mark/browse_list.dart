@@ -84,6 +84,42 @@ String browseVerifyCaption(String label) => switch (label) {
       _ => '',
     };
 
+/// Same-round marked rule for one browse tile (pure): true only when both
+/// the recorded mark and the tile's current display are known and equal
+/// (same window code). Unknown display never counts — an idle tile must not
+/// read Marked for a previous round — and a fresh code (next round) re-arms
+/// marking. The auto-advance hold ([mayAutoFaceFor] in student_home) is
+/// deliberately stricter (unknown display also holds); this is display-only.
+bool tileAlreadyMarkedFor({String? markedDisplay, required String display}) {
+  final marked = (markedDisplay ?? '').trim();
+  if (marked.isEmpty) return false;
+  final d = display.trim();
+  if (d.isEmpty) return false;
+  return d == marked;
+}
+
+/// Mark-page card rule for one browse tile (pure): display match OR
+/// round match. Hint-only listings carry no display code on isolating APs,
+/// so the display match alone never fires there — the round key
+/// (`'$classNo:$roundNo'`: visit number + in-visit round, stable within a
+/// visit and distinct across visits) covers it. When BOTH codes are known
+/// the code decides: a retaken round (fresh code, same numbers after a
+/// discard) re-arms marking even when the round key matches.
+bool tileMarkedForRound({
+  String? markedDisplay,
+  Set<String>? markedRounds,
+  required String display,
+  required int classNo,
+  required int roundNo,
+}) {
+  final marked = (markedDisplay ?? '').trim();
+  final d = display.trim();
+  if (marked.isNotEmpty && d.isNotEmpty) return d == marked;
+  return classNo > 0 &&
+      roundNo > 0 &&
+      (markedRounds?.contains('$classNo:$roundNo') ?? false);
+}
+
 class BrowseTile extends StatelessWidget {
   final LiveClass live;
   final String profEmail;
@@ -99,9 +135,22 @@ class BrowseTile extends StatelessWidget {
 
   final VoidCallback onTap;
 
-  /// Live round number for the ordinal under the course disc (0/negative
-  /// = unknown/closed → disc renders exactly as before, no caption).
+  /// Cumulative class number for the ordinal under the course disc
+  /// (prior sessions + in-visit round — the same N the prof roster shows
+  /// as `Class N`). 0/negative = unknown/fresh with no history → disc
+  /// renders exactly as before, no caption.
   final int classNo;
+
+  /// In-visit round number for the second under-disc line (`Round N`,
+  /// below the class ordinal — same number the prof round pills and the
+  /// per-round trail use). 0/negative hides the line.
+  final int roundNo;
+
+  /// True when this device already marked the currently-open round on this
+  /// host (same window display code — see the mark-page card rule). Renders
+  /// a `Marked` pill in the footer and is purely presentational: the tap
+  /// guard lives in the owning screen.
+  final bool alreadyMarked;
 
   const BrowseTile({
     super.key,
@@ -110,6 +159,8 @@ class BrowseTile extends StatelessWidget {
     this.profPhotoUrl = '',
     this.verifyLabel = '',
     this.classNo = 0,
+    this.roundNo = 0,
+    this.alreadyMarked = false,
     required this.onTap,
   });
 
@@ -126,9 +177,16 @@ class BrowseTile extends StatelessWidget {
     // beside the course name: even one pill squeezed the title out on
     // narrow phones, so line 1 carries no status at all (same clean
     // title rule as every other `StudentCard`; the Open pill used to
-    // sit there). Order: verify tag first, then Open.
+    // sit there). Order: Marked first (you are done for this round),
+    // then the verify tag, then Open — except Marked TAKES Open's slot:
+    // an open round you already marked reads Marked, never Open+Marked
+    // side by side (Open adds no information then, and the pair would
+    // grow the card a line on 360dp phones).
     final tag = browseVerifyTag(verifyLabel);
-    final openTag = a.windowOpen
+    final markedTag = alreadyMarked
+        ? const VerdictBadge(status: ProxStatus.marked, label: 'Marked')
+        : null;
+    final openTag = (a.windowOpen && !alreadyMarked)
         ? const VerdictBadge(
             status: ProxStatus.waiting,
             label: 'Open',
@@ -152,6 +210,7 @@ class BrowseTile extends StatelessWidget {
       // column only ("1st Class") — never the title section.
       avatarSize: 56,
       avatarCaption: classOrdinalLabel(classNo),
+      avatarSubCaption: roundOrdinalLabel(roundNo),
       photoUrl: profPhotoUrl,
       name: a.classLabel,
       // No host IP, no org on the card (join + org gate still use them
@@ -175,35 +234,46 @@ class BrowseTile extends StatelessWidget {
               : browseVerifyCaption(verifyLabel)),
       subtitle2MaxLines: 2,
       status: null,
-      // Both pills share the footer below the email/caption lines (never
-      // beside the title): verify tag first, Open just right of it,
-      // left-aligned. A Wrap, not a Row — Unverified + Open together
-      // exceed the footer width on 360dp phones (measured 91px overflow),
-      // so the pair flows to two lines there instead of striping. One
-      // pill (or a wide phone) still renders the identical single line;
-      // both absent renders exactly as before — no extra line.
-      footer: (tag == null && openTag == null)
+      // All pills share ONE footer line below the email/caption lines
+      // (never beside the title, never stacked): Marked + verify tag read
+      // side by side. A FittedBox scales the row down instead of wrapping,
+      // so the pair always fits one line even on 360dp phones (same
+      // contract as the Attendance summary badge trio). Marked still takes
+      // Open's slot, so an already-marked open round never shows both.
+      // All absent renders exactly as before — no extra line.
+      footer: (markedTag == null && tag == null && openTag == null)
           ? null
           : Align(
               alignment: Alignment.centerLeft,
-              child: Wrap(
-                spacing: ProxSpacing.xs,
-                runSpacing: ProxSpacing.xs,
-                children: [
-                  if (tag != null) tag,
-                  if (openTag != null) openTag,
-                ],
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerLeft,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (markedTag != null) markedTag,
+                    if (markedTag != null &&
+                        (tag != null || openTag != null))
+                      const SizedBox(width: ProxSpacing.xs),
+                    if (tag != null) tag,
+                    if (tag != null && openTag != null)
+                      const SizedBox(width: ProxSpacing.xs),
+                    if (openTag != null) openTag,
+                  ],
+                ),
               ),
             ),
       onTap: onTap,
     );
-    final row = Row(
-      crossAxisAlignment: CrossAxisAlignment.center,
-      children: [
-        Expanded(child: card),
-        const SizedBox(width: ProxSpacing.sm),
-        _SignalCluster(bars: bars, windowOpen: a.windowOpen),
-      ],
+    final row = RepaintBoundary(
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Expanded(child: card),
+          const SizedBox(width: ProxSpacing.sm),
+          _SignalCluster(bars: bars, windowOpen: a.windowOpen),
+        ],
+      ),
     );
     // Non-idle ring (window open only — mirrors the `idle` caption /
     // `Open` badge source of truth): the same gradient + glow idiom as

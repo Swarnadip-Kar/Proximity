@@ -93,7 +93,8 @@ class FakeCloudSync implements CloudSync {
             attestationChain: List<String>.of(doc.attestationChain),
             livenessVer: doc.livenessVer,
             integrityFlag: doc.integrityFlag,
-            deviceId: doc.deviceId);
+            deviceId: doc.deviceId,
+            lastFaceRescanAtMillis: doc.lastFaceRescanAtMillis);
     devices[withOrg.email.toLowerCase()] = withOrg;
     if (withOrg.installId.isNotEmpty) {
       installs[withOrg.installId] = withOrg.email.toLowerCase();
@@ -113,6 +114,11 @@ class FakeCloudSync implements CloudSync {
   /// throws StateError(cloudRulesHint('id update')) like production rules
   /// would before a rules deploy.
   bool denyIdUpdate = false;
+
+  /// Test seam for rules-denied directory reads: when true,
+  /// [searchStudents] throws like production rules would on deployments
+  /// without directory read access.
+  bool denyDirectorySearch = false;
 
   @override
   Future<void> updateStudentRoll(
@@ -155,6 +161,7 @@ class FakeCloudSync implements CloudSync {
       livenessVer: binding.livenessVer,
       integrityFlag: binding.integrityFlag,
       deviceId: binding.deviceId,
+      lastFaceRescanAtMillis: binding.lastFaceRescanAtMillis,
     );
     final row = dir[key];
     if (row != null) {
@@ -182,19 +189,45 @@ class FakeCloudSync implements CloudSync {
       int limit = 10,
       String org = ''}) async {
     _needOnline();
+    if (denyDirectorySearch) {
+      throw StateError(cloudRulesHint('directory search'));
+    }
     final (email: eq, roll: rq, name: nq) = normalizeSearchPrefixes(
         emailPrefix: emailPrefix,
         rollPrefix: rollPrefix,
         namePrefix: namePrefix);
     if (eq.isEmpty && rq.isEmpty && nq.isEmpty) return const [];
+    bool orgOk(StudentDirectoryEntry e) {
+      if (org.isNotEmpty && e.org.isNotEmpty && e.org != org) return false;
+      if (org.isNotEmpty && e.org.isEmpty) return false;
+      return true;
+    }
+
     final seen = <String, StudentDirectoryEntry>{};
     for (final e in dir.values) {
-      if (org.isNotEmpty && e.org.isNotEmpty && e.org != org) continue;
-      if (org.isNotEmpty && e.org.isEmpty) continue;
+      if (!orgOk(e)) continue;
       if (eq.isNotEmpty && e.email.startsWith(eq)) seen[e.email] = e;
       if (rq.isNotEmpty && e.roll.startsWith(rq)) seen[e.email] = e;
       if (nq.isNotEmpty && e.name.toLowerCase().startsWith(nq)) {
         seen[e.email] = e;
+      }
+    }
+    // Contains fallback (substring, not just prefix): typing a middle
+    // fragment like `2210` must match `*2210*` rolls. Runs only when the
+    // prefix tier found nothing, over the same org scope.
+    if (seen.isEmpty) {
+      for (final e in dir.values) {
+        if (seen.length >= limit) break;
+        if (!orgOk(e)) continue;
+        if (seen.containsKey(e.email)) continue;
+        if (eq.isNotEmpty && fieldClose(e.email, eq, fuzzy: false)) {
+          seen[e.email] = e;
+        } else if (rq.isNotEmpty && fieldClose(e.roll, rq, fuzzy: true)) {
+          seen[e.email] = e;
+        } else if (nq.isNotEmpty &&
+            fieldClose(e.name, nq, fuzzy: false)) {
+          seen[e.email] = e;
+        }
       }
     }
     final out = seen.values.toList()
@@ -251,6 +284,7 @@ class FakeCloudSync implements CloudSync {
       appAttestRawHex: doc.appAttestRawHex.trim().toLowerCase(),
       appAttestCredKeyHex: doc.appAttestCredKeyHex.trim().toLowerCase(),
       deviceId: doc.deviceId.trim(),
+      lastFaceRescanAtMillis: doc.lastFaceRescanAtMillis,
     );
     installs[installId] = key;
     dir[key] = StudentDirectoryEntry(
@@ -304,6 +338,7 @@ class FakeCloudSync implements CloudSync {
       livenessVer: binding.livenessVer,
       integrityFlag: binding.integrityFlag,
       deviceId: binding.deviceId,
+      lastFaceRescanAtMillis: binding.lastFaceRescanAtMillis,
     );
     return true;
   }

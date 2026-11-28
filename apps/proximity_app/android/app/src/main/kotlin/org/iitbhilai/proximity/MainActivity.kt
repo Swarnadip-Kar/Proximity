@@ -144,6 +144,178 @@ class MainActivity : FlutterFragmentActivity() {
         } ?: emptyArray()
     }
 
+    override fun configureFlutterEngine(flutterEngine: io.flutter.embedding.engine.FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        io.flutter.plugin.common.MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "org.iitbhilai.proximity/hardware_id"
+        ).setMethodCallHandler { call, result ->
+            if (call.method == "getAndroidId") {
+                val id = android.provider.Settings.Secure.getString(
+                    contentResolver,
+                    android.provider.Settings.Secure.ANDROID_ID
+                )
+                result.success(id ?: "")
+            } else if (call.method == "getMemoryInfo") {
+                // No permission needed: total RAM + the OS low-RAM flag
+                // (ActivityManager.isLowRamDevice — OEM-tuned). The Dart
+                // relay policy treats either signal as passive-listen.
+                val am = getSystemService(android.content.Context.ACTIVITY_SERVICE)
+                    as android.app.ActivityManager
+                val info = android.app.ActivityManager.MemoryInfo()
+                am.getMemoryInfo(info)
+                result.success(mapOf(
+                    "totalMemBytes" to info.totalMem,
+                    "lowRamDevice" to am.isLowRamDevice
+                ))
+            } else {
+                result.notImplemented()
+            }
+        }
+        registerScreenBrightnessChannel(flutterEngine)
+        registerAmbientLightChannel(flutterEngine)
+        registerKeystoreLogChannel(flutterEngine)
+    }
+
+    // Enroll flash assist (Dart: features/setup/flash_assist.dart).
+    // Window brightness, NOT system brightness: a per-window attribute
+    // that dies with the window, so backgrounding/kill self-heals a missed
+    // Dart-side restore. getBrightness returns -1.0 when the window follows
+    // the system (restored verbatim); setBrightness takes 0.0..1.0.
+    // Callbacks already run on the platform thread; runOnUiThread is
+    // belt-and-braces for OEM handler quirks.
+    private fun registerScreenBrightnessChannel(flutterEngine: io.flutter.embedding.engine.FlutterEngine) {
+        io.flutter.plugin.common.MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "org.iitbhilai.proximity/screen_brightness"
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "getBrightness" -> {
+                    result.success(window.attributes.screenBrightness.toDouble())
+                }
+                "setBrightness" -> {
+                    // Negative (Dart sends -1.0) = follow system: clear the
+                    // window override so the OS brightness slider works again
+                    // after back navigation. Coercing it into 0..1 stranded
+                    // the window at darkest with "controlled by another app".
+                    val raw = call.argument<Double>("value")
+                    val v = if (raw != null && raw < 0) -1.0f
+                        else (raw ?: 1.0).coerceIn(0.0, 1.0).toFloat()
+                    runOnUiThread {
+                        val attrs = window.attributes
+                        attrs.screenBrightness = v
+                        window.attributes = attrs
+                        result.success(null)
+                    }
+                }
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    // Live ambient light (Dart: features/setup/ambient_light.dart).
+    // TYPE_LIGHT lux at sensor rate (~5Hz, no permission needed) for the
+    // instant flash-assist trigger: true pre-AE ambient, unlike the
+    // auto-exposed capture crops. No sensor (emulator, some low-end) ends
+    // the stream with UNAVAILABLE and Dart falls back to capture
+    // brightness. Listener lives only while Dart listens (capture screens
+    // up) — negligible battery.
+    private fun registerAmbientLightChannel(flutterEngine: io.flutter.embedding.engine.FlutterEngine) {
+        io.flutter.plugin.common.EventChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "org.iitbhilai.proximity/ambient_light"
+        ).setStreamHandler(object : io.flutter.plugin.common.EventChannel.StreamHandler {
+            private var listener: android.hardware.SensorEventListener? = null
+            private var manager: android.hardware.SensorManager? = null
+
+            override fun onListen(args: Any?, events: io.flutter.plugin.common.EventChannel.EventSink?) {
+                val sink = events ?: return
+                val mgr = getSystemService(android.content.Context.SENSOR_SERVICE)
+                    as android.hardware.SensorManager
+                val sensor = mgr.getDefaultSensor(android.hardware.Sensor.TYPE_LIGHT)
+                if (sensor == null) {
+                    sink.error("UNAVAILABLE", "No ambient light sensor", null)
+                    return
+                }
+                manager = mgr
+                val l = object : android.hardware.SensorEventListener {
+                    override fun onSensorChanged(e: android.hardware.SensorEvent?) {
+                        if (e != null && e.values.isNotEmpty()) {
+                            sink.success(e.values[0].toDouble())
+                        }
+                    }
+                    override fun onAccuracyChanged(
+                        s: android.hardware.Sensor?, acc: Int) {}
+                }
+                listener = l
+                mgr.registerListener(
+                    l, sensor, android.hardware.SensorManager.SENSOR_DELAY_NORMAL)
+            }
+
+            override fun onCancel(args: Any?) {
+                try {
+                    val l = listener
+                    if (l != null) manager?.unregisterListener(l)
+                } catch (_: Exception) {}
+                listener = null
+                manager = null
+            }
+        })
+    }
+
+    // Keystore failure forensics (Dart: core/enrollment.dart generateKey
+    // catch). The attested_secure_keys plugin logs per-attempt native
+    // failures (attempt #N failed: <Class>) ONLY to logcat with no Dart
+    // channel, and a release app cannot grant itself READ_LOGS — but an
+    // app may always read its OWN logcat (UID-filtered, no permission).
+    // This channel dumps the current process's AttestedSecureKeys lines
+    // (bounded) so a field failure names the OS cause with one tap and no
+    // cable. Best-effort: any exec/read failure returns an empty list,
+    // never an error (must not fail the Dart error path over forensics).
+    private fun registerKeystoreLogChannel(flutterEngine: io.flutter.embedding.engine.FlutterEngine) {
+        io.flutter.plugin.common.MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "org.iitbhilai.proximity/keystore_log"
+        ).setMethodCallHandler { call, result ->
+            if (call.method == "dumpKeystoreLog") {
+                Thread {
+                    val lines: List<String> = try {
+                        val pid = android.os.Process.myPid()
+                        val proc = Runtime.getRuntime().exec(arrayOf(
+                            "logcat", "-d",
+                            "--pid", pid.toString(),
+                            "-t", "200",
+                            "-v", "brief",
+                            "AttestedSecureKeys:D", "*:S"
+                        ))
+                        val done = proc.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)
+                        val out = if (done) {
+                            proc.inputStream.bufferedReader().readText()
+                        } else {
+                            proc.destroy()
+                            ""
+                        }
+                        out.lines()
+                            .map { it.trim() }
+                            .filter { it.contains("AttestedSecureKeys") }
+                            .takeLast(40)
+                            .map { if (it.length > 300) it.substring(0, 300) + "…" else it }
+                    } catch (e: Exception) {
+                        emptyList()
+                    }
+                    // Reply on the platform thread: MethodChannel results are
+                    // not safe to complete from a worker thread, and the
+                    // activity may have detached while logcat ran.
+                    runOnUiThread {
+                        try { result.success(lines) } catch (_ignored: Exception) {}
+                    }
+                }.start()
+            } else {
+                result.notImplemented()
+            }
+        }
+    }
+
     private fun ByteArray.toHex(): String {
         val chars = CharArray(size * 2)
         val hex = "0123456789ABCDEF"

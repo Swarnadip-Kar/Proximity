@@ -3,13 +3,14 @@
 // [UniversalBleRadio] (Android/iOS/macOS/Windows): scan filtered on the
 // fixed 16-bit [kAirSvc], advertise [kAirSvc + air manufacturer payload]
 // via universal_ble peripheral, GATT client fallback (MTU 517 where
-// exposed). v2 air bytes everywhere (protocol/air.dart) — identical
+// exposed). Single air format everywhere (protocol/air.dart) — identical
 // semantics all OS: everything fits the 31B primary packet, so no
 // platform depends on scan responses.
 // [LinuxBleRadio]: universal_ble scan + BlueZ D-Bus advertise shim
 // (universal_ble on Linux is scan-only).
-// peerW: unused by the v2 air path (kept for the GATT fallback); the
-// professor matches radio sightings by response token instead.
+// peerW rides POST /prove for server dup/sighting matching (not the BLE
+// air path — the professor matches radio sightings by response token
+// instead); the GATT fallback retains local use.
 library;
 
 import 'dart:async';
@@ -155,6 +156,7 @@ class AirParserAdapter {
       log: BleLog.log,
     );
     if (hit == null) return null;
+    final hop = hit.hop;
     return BleSighting(
       version: hit.version,
       type: hit.type,
@@ -165,8 +167,11 @@ class AirParserAdapter {
       legacyUuid: hit.legacyUuid,
       relayed: hit.relayed,
       denseHint: hit.denseHint,
+      hop: hop,
       rssiDbm: hit.rssiDbm,
       at: hit.at,
+      // Compat ttl mirrors the wire hop (explicit ttl=0 still drops).
+      ttl: (kTtlOriginate - hop).clamp(0, kTtlOriginate),
     );
   }
 }
@@ -180,8 +185,8 @@ class UniversalBleRadio implements BlePlatformDelegate {
   @override
   Future<void> startAirPacket(String airServiceUuid, Uint8List airMfg,
       {List<int>? scanResponse}) async {
-    // v2 air packet (protocol/air.dart): fixed 16-bit [kAirSvc] + 18B
-    // manufacturer payload, 29B total in the PRIMARY advertisement —
+    // Single air format (protocol/air.dart): fixed 16-bit [kAirSvc] + 19B
+    // manufacturer payload, 30B total in the PRIMARY advertisement —
     // identical bytes on Android/Linux/macOS/Windows.
     BleLog.log('BLE', 'ADV start ${BleLog.shortUuid(airServiceUuid)}…');
     await UniversalBlePeripheral.stopAdvertising();
@@ -219,20 +224,46 @@ class UniversalBleRadio implements BlePlatformDelegate {
       UniversalBlePeripheral.stopAdvertising();
 
   @override
-  Future<void> startScanning(void Function(BleSighting s) onSight) async {
+  Future<void> startScanning(void Function(BleSighting s) onSight,
+      {bool lowDuty = false}) async {
     _onSight = onSight;
     UniversalBle.onScanResult = (BleDevice d) {
+      // Pre-parse RSSI floor: sub-(-90) noise never pays Uuid normalize +
+      // AirParser + hex + DateTime work. Matches engine drop floor.
+      try {
+        final rssi = d.rssi;
+        if (rssi != null && rssi < -90) return;
+      } catch (_) {}
       final s = _parser.map(d);
       // Most neighbours parse to nothing and drop silently here; the
       // parser logs FCD2 halves so air visibility stays debuggable.
       if (s != null) _onSight?.call(s);
     };
-    // Unfiltered scan: v1 rotating UUIDs share no common service with v2,
-    // so hardware filtering would drop one format. Parsing in [AirParser]
-    // is the filter.
-    BleLog.log('BLE', 'scan start (unfiltered, dual-format)');
+    // Unfiltered scan: v1 rotating UUIDs share no common service with the
+    // mfg format, so hardware filtering would drop one side. Parsing in
+    // [AirParser] is the filter.
+    // Duty split: browse/discovery scans pass lowDuty (balanced — cheaper
+    // duty cycle while waiting for a class to appear); listen/prove scans
+    // keep LOW_LATENCY (allMatches, aggressive, max) so duty-cycled stacks
+    // do not miss the student's ~1s response burst. Other platforms ignore
+    // the android block (CoreBluetooth/BlueZ manage duty-cycle themselves).
+    // No TX knob exists in universal_ble peripheral options, so reliability
+    // on the advertise side comes from the Dart burst, not here.
+    BleLog.log(
+        'BLE', 'scan start (unfiltered, dual-format${lowDuty ? ', low-duty' : ''})');
     try {
-      await UniversalBle.startScan();
+      await UniversalBle.startScan(
+        platformConfig: PlatformConfig(
+          android: AndroidOptions(
+            scanMode: lowDuty
+                ? AndroidScanMode.balanced
+                : AndroidScanMode.lowLatency,
+            callbackType: [AndroidScanCallbackType.allMatches],
+            matchMode: AndroidScanMatchMode.aggressive,
+            numOfMatches: AndroidScanNumOfMatches.max,
+          ),
+        ),
+      );
       BleLog.log('BLE', 'scan active');
     } catch (e) {
       BleLog.log('BLE', 'scan start FAILED: $e');

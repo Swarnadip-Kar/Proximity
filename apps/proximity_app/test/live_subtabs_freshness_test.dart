@@ -19,6 +19,7 @@ import 'package:proximity_app/core/ble_radio.dart';
 import 'package:proximity_app/core/cloud_sync.dart';
 import 'package:proximity_app/core/device_store.dart';
 import 'package:proximity_app/core/enrollment.dart';
+import 'package:proximity_app/core/security/user_presence.dart';
 import 'package:proximity_app/core/host_driver.dart';
 import 'package:proximity_app/core/student_driver.dart';
 import 'package:proximity_app/design/app_theme.dart';
@@ -26,6 +27,7 @@ import 'package:proximity_app/features/face_identity/device_key.dart';
 import 'package:proximity_app/features/face_identity/face_verifier.dart';
 import 'package:proximity_app/features/live/live_refresh.dart';
 import 'package:proximity_app/features/live/live_session.dart';
+import 'package:proximity_app/widgets/verdict_badge.dart';
 import 'package:proximity_app/features/records/course_overview_screen.dart';
 import 'package:proximity_app/features/records/prof_courses_screen.dart';
 import 'package:proximity_app/screens/shells.dart';
@@ -326,6 +328,7 @@ void main() {
             store: ref.watch(deviceStoreProvider),
             verifier: FakeFaceVerifier(),
             deviceKey: FakeDeviceKey(),
+            presenceGate: FakePresenceGate(),
           ),
         ),
       ],
@@ -413,6 +416,21 @@ void main() {
     // Default = Roster: nobody marked yet — absent reads the union.
     expect(find.text('Present 0'), findsOneWidget);
     expect(find.text('Absent 2'), findsOneWidget);
+    // Absent tab lists the union members missing from this visit.
+    await t.tap(find.text('Absent 2'));
+    await t.pumpAndSettle();
+    expect(find.text('Absent list'), findsOneWidget);
+    expect(
+        find.byWidgetPredicate(
+            (w) => w is SelectableVerdictBadge && w.selected),
+        findsOneWidget);
+    expect(find.textContaining('a@x.in'), findsOneWidget);
+    expect(find.textContaining('b@x.in'), findsOneWidget);
+    // Tapping the selected badge again returns to the combined list.
+    await t.tap(find.text('Absent 2'));
+    await t.pumpAndSettle();
+    expect(find.text('Absent list'), findsNothing);
+    expect(find.textContaining('a@x.in'), findsNothing);
     // Live window + marks, then Stop notes the round: the intersection
     // contract counts noted windows only, so the trio recomputes on the
     // tick rebuilds with no tab switch and no professor tap. Bounded
@@ -427,10 +445,64 @@ void main() {
     expect(find.text('Stop'), findsOneWidget);
     host.tally.mark('a@x.in', 'A', 1, roll: '1');
     host.tally.mark('b@x.in', 'B', 1, roll: '2');
+    // ensureVisible: the floating dock can otherwise swallow the tap
+    // (hit-test miss leaves the window live and the roster stale).
+    await t.ensureVisible(find.text('Stop'));
+    await t.pumpAndSettle();
     await t.tap(find.text('Stop'));
     await t.pumpAndSettle();
-    expect(find.text('Present 2'), findsOneWidget);
+    // FakeHostDriver seeds 2 demo students on startWindow — all four are
+    // marked in the single round, so the union absent clears.
+    expect(find.text('Present 4'), findsOneWidget);
     expect(find.text('Absent 0'), findsOneWidget);
+    // Present tab shows every marked row; Partial tab is empty (single
+    // round — no partials possible); Absent tab is empty (union clears).
+    await t.tap(find.text('Present 4'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('a@x.in'), findsOneWidget);
+    await t.tap(find.text('Partial 0'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('No partials'), findsOneWidget);
+    await t.tap(find.text('Absent 0'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('Nobody absent'), findsOneWidget);
+    expect(t.takeException(), isNull);
+  });
+
+  testWidgets('face-flag flip repaints live, no manual refresh',
+      (t) async {
+    // Unverified→verified clears faceFlag with NO count move (stays
+    // present in every round) — the old count-only tick never rebuilt,
+    // so the pill needed a manual refresh. The tally-fingerprint delta
+    // rebuilds on the idle poll instead. Bounded pumps only.
+    final store = InMemoryDeviceStore();
+    await store.addCourse('CS201');
+    final host = FakeHostDriver();
+    await host.startHosting(classLabel: 'CS201');
+    host.tally.noteWindow(1);
+    host.tally.mark('a@x.in', 'A', 1, roll: '1', faceFlag: true);
+    await t.pumpWidget(helpers.testScope(
+        store: store,
+        hostDriver: host,
+        cloud: FakeCloudSync(online: false),
+        home: MaterialApp(
+            theme: proxLightTheme(),
+            home: const TakeAttendanceScreen(courseName: 'CS201'))));
+    await t.pump();
+    for (var i = 0; i < 4; i++) {
+      await t.pump(const Duration(milliseconds: 500));
+    }
+    expect(find.text('Present 1'), findsOneWidget);
+    expect(find.text('Unverified'), findsOneWidget);
+    // Server-side verify lands mid-lecture: flag clears, counts still.
+    host.tally.clearFaceFlag('a@x.in');
+    expect(host.tally.confirmedCount, 1);
+    for (var i = 0; i < 6; i++) {
+      await t.pump(const Duration(milliseconds: 500));
+    }
+    expect(find.text('Verified'), findsOneWidget);
+    expect(find.text('Unverified'), findsNothing);
+    expect(find.text('Present 1'), findsOneWidget);
     expect(t.takeException(), isNull);
   });
 

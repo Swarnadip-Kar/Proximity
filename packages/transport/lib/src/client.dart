@@ -126,6 +126,7 @@ class ProxClient {
         int waiting,
         String display,
         int windowNo,
+        int classNo,
         String org,
         String profEmail,
         String profPhoto,
@@ -153,6 +154,7 @@ class ProxClient {
           waiting: 0,
           display: '',
           windowNo: 0,
+          classNo: 0,
           org: '',
           profEmail: '',
           profPhoto: '',
@@ -168,6 +170,7 @@ class ProxClient {
           waiting: 0,
           display: '',
           windowNo: 0,
+          classNo: 0,
           org: '',
           profEmail: '',
           profPhoto: '',
@@ -175,13 +178,18 @@ class ProxClient {
         );
       }
       final m = jsonDecode(body) as Map<String, dynamic>;
+      final rawWindowNo = (m['windowNo'] as num?)?.toInt() ?? 0;
       return (
         reachable: true,
         windowOpen: (m['windowOpen'] as bool?) ?? false,
         classLabel: (m['class'] as String?) ?? '',
         waiting: (m['waiting'] as num?)?.toInt() ?? 0,
         display: (m['display'] as String?) ?? '',
-        windowNo: (m['windowNo'] as num?)?.toInt() ?? 0,
+        windowNo: rawWindowNo,
+        // Cumulative Class N both sides render (prior sessions + in-visit
+        // round). Legacy hosts omit it → fall back to the raw round so old
+        // tiles read exactly as before.
+        classNo: (m['classNo'] as num?)?.toInt() ?? rawWindowNo,
         org: (m['org'] as String?) ?? '',
         profEmail: ((m['profEmail'] as String?) ?? '').trim().toLowerCase(),
         profPhoto: ((m['profPhoto'] as String?) ?? '').trim(),
@@ -196,6 +204,7 @@ class ProxClient {
         waiting: 0,
         display: '',
         windowNo: 0,
+        classNo: 0,
         org: '',
         profEmail: '',
         profPhoto: '',
@@ -395,6 +404,23 @@ class ProxClient {
       final sigPrev = Uint8List.fromList(hexDecode(sigPrevHex));
       if (verifies(jPrev, sigPrev)) return descFor(jPrev, sigPrev);
     }
+    // Relay-delay fallback (500-seat hall): the radio token is two ticks
+    // behind — relay propagation + scan restart + ADV bus contention can
+    // push the heard challenge 20s behind the professor's live rotation.
+    final jPrev2 = body['j_prev2'] as int?;
+    final sigPrev2Hex = body['sigP_prev2'] as String?;
+    if (jPrev2 != null && sigPrev2Hex != null && jPrev2 >= 0) {
+      final sigPrev2 = Uint8List.fromList(hexDecode(sigPrev2Hex));
+      if (verifies(jPrev2, sigPrev2)) return descFor(jPrev2, sigPrev2);
+    }
+    // 3-hop mesh relay fallback (auditorium back rows): the radio token is
+    // three ticks behind (30s) due to multiple intermediate relay hops.
+    final jPrev3 = body['j_prev3'] as int?;
+    final sigPrev3Hex = body['sigP_prev3'] as String?;
+    if (jPrev3 != null && sigPrev3Hex != null && jPrev3 >= 0) {
+      final sigPrev3 = Uint8List.fromList(hexDecode(sigPrev3Hex));
+      if (verifies(jPrev3, sigPrev3)) return descFor(jPrev3, sigPrev3);
+    }
     throw StateError('prof signature mismatch (stale token or fake professor?)');
   }
 
@@ -457,6 +483,18 @@ class ProxClient {
     String appAttestRaw = '',
     String appAttestCredKey = '',
   }) async {
+    // HW-sign memo: dSigFor hits secure hardware (biometric grant) — the
+    // preimage inputs are constant per prove() call, so sign once and reuse
+    // across transport retries instead of prompting up to maxAttempts times
+    // for identical bytes. Keyed on the exact inputs (a legacy caller with
+    // a null stamp gets a fresh stamp per attempt and re-signs, as before).
+    final dSigCache = <String, Future<Uint8List>>{};
+    final dSigInner = dSigFor;
+    Future<Uint8List> Function(Uint8List, int, String)? memoDsigFor;
+    if (dSigInner != null) {
+      memoDsigFor = (t, jj, h) => dSigCache.putIfAbsent(
+          '${hexEncode(t)}|$jj|$h', () => dSigInner(t, jj, h));
+    }
     Object? lastErr;
     for (var attempt = 0; attempt < maxAttempts; attempt++) {
       if (attempt > 0) {
@@ -479,7 +517,7 @@ class ProxClient {
           faceValidAtMs: faceValidAtMs,
           verifierVer: verifierVer,
           pkD: pkD,
-          dSigFor: dSigFor,
+          dSigFor: memoDsigFor,
           attestationLevel: attestationLevel,
           attestedUntilMs: attestedUntilMs,
           faceVecB64: faceVecB64,

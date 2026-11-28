@@ -121,9 +121,32 @@ class EnrollCapturePreview extends StatelessWidget {
   /// message, so the two never stack on small preview areas.
   final bool promptVisible;
 
-  /// Edge-to-edge top inset forwarded to the overlay's top bar so it
-  /// clears the transparent overlay app bar (composer passes the app-bar
+  /// Edge-to-edge top inset (additive option, kept for any future
+  /// overlay-bar caller with a byte-identical default): the bottom filling
+  /// gauge needs no inset.
   final double overlayTopInset;
+
+  /// Live head-pose wheels (all null = hidden): the guided target slot +
+  /// latest holder-perspective angles, forwarded to the overlay.
+  final String? targetSlot;
+  final double? liveYaw;
+  final double? livePitch;
+
+  /// Locked key gate (vs a genuinely missing key): shows unlock-and-retry
+  /// copy with a Try-again button that re-runs restore + camera open.
+  /// False (default) keeps the static fail copy with no action.
+  final bool restoreLocked;
+
+  /// Retry action for [restoreLocked] (ignored unless locked and the fail
+  /// branch is active).
+  final Future<void> Function()? onRetryRestore;
+
+  /// Ring-light flash assist level (dark session only — see flash_assist
+  /// + the driver's graded [flashLevel]). Wired straight into the shared
+  /// overlay's own ring painter (uniform light above the scrim). 0.0
+  /// (default) paints nothing extra: the bare-surface preview + overlay
+  /// contract is byte-identical to the no-assist path.
+  final double flashLevel;
 
   const EnrollCapturePreview({
     super.key,
@@ -142,12 +165,39 @@ class EnrollCapturePreview extends StatelessWidget {
     this.previewAspectRatio,
     this.overlayTopInset = 0.0,
     this.promptVisible = true,
+    this.targetSlot,
+    this.liveYaw,
+    this.livePitch,
+    this.restoreLocked = false,
+    this.onRetryRestore,
+    this.flashLevel = 0.0,
   });
 
   @override
   Widget build(BuildContext context) {
     final fail = failMessage;
     if (fail != null) {
+      // Locked gate (key behind the lock): message + in-place retry.
+      // Genuinely missing keys keep the static copy with no action.
+      final retry = onRetryRestore;
+      if (restoreLocked && retry != null) {
+        return Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(fail, textAlign: TextAlign.center),
+                const SizedBox(height: ProxSpacing.md),
+                ProxPrimaryButton(
+                  label: const Text('Try again'),
+                  onPressed: () => unawaited(retry()),
+                ),
+              ],
+            ),
+          ),
+        );
+      }
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(24),
@@ -159,49 +209,61 @@ class EnrollCapturePreview extends StatelessWidget {
       return const Center(child: CircularProgressIndicator());
     }
     final ctl = controller;
-    // Displayed video-box aspect for the overlay: the overlay MUST derive
-    // its oval/comet from this same box, never the full Stack size —
-    // otherwise the guide drifts off the undistorted feed whenever the
-    // screen differs from the sensor. Explicit test-seam value wins;
-    // otherwise resolve from the live controller (orientation-adjusted via
-    // [displayedPreviewAspect]); uninitialized/test fake → null keeps the
-    // full-size fallback with zero visual change on the placeholder.
-    double? previewAspect = previewAspectRatio;
-    if (previewAspect == null && ctl != null) {
+    // Overlay aspect: under full-bleed cover the video box IS the Stack,
+    // so the overlay always takes the null (full size) path — deriving
+    // from a bar box would shrink the guide off the visible feed. The
+    // explicit test-seam value is accepted for signature compat and
+    // ignored (the seam renders bare, same as the placeholder).
+    // Full-bleed raw feed (user-directed edge-to-edge): the sensor frame
+    // COVERS the Stack (center-cropped — never squished, no color
+    // treatment, raw feed as the background) instead of letterboxing
+    // with pillar/letter bars. No bars means no gap widths that can ever
+    // differ between entries; the overlay derives from the full Stack
+    // (aspect null below) so guide/wheels stay aligned with the visible
+    // feed by construction. Capture stills are unaffected (takePicture
+    // returns the full sensor frame, never the crop). Cover uses
+    // explicit box math + OverflowBox centering (see [_CoverFeed]) —
+    // deliberately NO transform anywhere (no FittedBox/Transform): the
+    // platform texture paints exactly as the proven bare path did, only
+    // larger. Null controller (test fake only, never on-device) renders
+    // an undecorated spacer of the same place in the tree.
+    Widget surface;
+    final seam = preview;
+    if (seam != null) {
+      surface = seam;
+    } else if (ctl == null) {
+      surface = const SizedBox.expand();
+    } else {
+      double? ar;
       try {
         if (ctl.value.isInitialized) {
           final a = displayedPreviewAspect(ctl.value);
-          if (a.isFinite && a > 0) previewAspect = a;
+          if (a.isFinite && a > 0) ar = a;
         }
       } catch (_) {
-        previewAspect = null;
+        ar = null;
       }
+      // Unknown ratio (should not happen — the controller gate above
+      // requires initialized): proven bare path, never a garbage box.
+      surface = ar == null
+          ? CameraPreview(ctl)
+          : _CoverFeed(aspectRatio: ar, child: CameraPreview(ctl));
     }
-    // ZERO treatment: the preview surface is a DIRECT Stack child — bare
-    // `CameraPreview` (which self-maintains its native aspect internally),
-    // with no Container/Box/decoration/effect/fit of any kind around it.
-    // The Stack stays loose + centered so nothing ever force-fills the
-    // frame (`StackFit.expand` would stretch faces again). Null
-    // controller (test fake only, never on-device) renders an undecorated
-    // spacer of the same place in the tree.
-    final surface =
-        preview ?? (ctl != null ? CameraPreview(ctl) : const SizedBox.expand());
-    // Preview rides low: top offset drops the whole feed + overlay block
-    // (Padding is layout-neutral for the path pins — no SafeArea, aspect,
-    // fit, constraint, or container in the preview chain).
-    return Padding(
-      padding: const EdgeInsets.only(top: ProxSpacing.xxl),
-      child: Stack(
-        alignment: Alignment.center,
-        fit: StackFit.loose,
+    // Below-app-bar layout: the Stack starts directly under the opaque
+    // bar (no top offset — the old "rides low" Padding died with the
+    // transparent overlay bar). The preview chain carries no SafeArea,
+    // no fit transform, and no color filter — explicit cover math only.
+    return Stack(
+      alignment: Alignment.center,
+      fit: StackFit.loose,
       children: [
         surface,
         // The overlay ACTUALLY renders above the preview: this
         // overlay is inside the preview Stack (not beside
         // it), pointer-transparent, repainting per shot.
-        // THE shared single-oval overlay (override 2026-09-10 — top bar =
-        // overall progress, oval + comet = live head target for the next
-        // unfilled angle, one prompt below the oval; totalAngles comes from
+        // THE shared single-oval overlay (override 2026-09-10 — bottom
+        // bar = overall progress, oval + comet = live head target for the next
+        // unfilled angle, one prompt above the oval; totalAngles comes from
         // the controller's own slot list, verified 5 via faceEnrollSlots,
         // never hardcoded).
         CaptureOverlay(
@@ -209,10 +271,18 @@ class EnrollCapturePreview extends StatelessWidget {
           currentAngle: nextAngle,
           totalAngles: totalAngles,
           statusLine: statusLine,
-          sweepAngle: sweepAngle,
-          previewAspectRatio: previewAspect,
+          sweepAngle: sweepAngle,          // Cover path (live controller): the video box IS the Stack, so
+          // the overlay takes the null (full size) path — deriving from a
+          // bar box would shrink the guide off the visible feed. Seam path
+          // (tests): the bare test frame keeps its video box so the guide
+          // stays aligned with it there too.
+          previewAspectRatio: preview == null ? null : previewAspectRatio,
           topInset: overlayTopInset,
           showStatusLine: promptVisible,
+          poseYaw: liveYaw,
+          posePitch: livePitch,
+          poseTargetSlot: targetSlot,
+          flashLevel: flashLevel,
           // Save-error banner takes the prompt slot inside the overlay
           // (same geometry, zero layout effect on the feed). SafeArea
           // ancestor pinned (notch-aware) with all sides off: the slot is
@@ -231,8 +301,46 @@ class EnrollCapturePreview extends StatelessWidget {
               : null,
         ),
       ],
-      ),
     );
+  }
+}
+
+/// Full-bleed camera surface: explicit cover box, zero transforms.
+/// [aspectRatio] is the orientation-adjusted sensor ratio
+/// ([displayedPreviewAspect] — the exact size CameraPreview sizes itself
+/// to), so the inner box matches the native frame pixel-for-pixel (no
+/// squish); the outer box is the Stack area; [OverflowBox] centers the
+/// oversized inner box and [ClipRect] crops the bleed. The texture
+/// paints untransformed, exactly as the proven bare path — only larger.
+class _CoverFeed extends StatelessWidget {
+  final double aspectRatio;
+  final Widget child;
+  const _CoverFeed({required this.aspectRatio, required this.child});
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(builder: (context, constraints) {
+      final size = constraints.biggest;
+      // Unbounded (should not happen — the Stack lives in an Expanded):
+      // proven bare path, never a garbage box.
+      if (!size.isFinite) return child;
+      var w = size.width;
+      var h = w / aspectRatio;
+      if (h < size.height) {
+        h = size.height;
+        w = h * aspectRatio;
+      }
+      return ClipRect(
+        child: SizedBox.fromSize(
+          size: size,
+          child: OverflowBox(
+            maxWidth: w,
+            maxHeight: h,
+            child: SizedBox(width: w, height: h, child: child),
+          ),
+        ),
+      );
+    });
   }
 }
 
@@ -261,6 +369,12 @@ class EnrollCaptureBottomBar extends StatelessWidget {
   final String? recaptureSlot;
   final Future<void> Function(String slot)? onRecapture;
 
+  /// Live vitality readout for the bottom bar (null = hidden): the latest
+  /// measured liveness score + guided target, rendered BELOW the button
+  /// slot in every state (mid-flow, saving, terminal) so the bar height
+  /// never moves between transitions. Test-only constructions leave null.
+  final String? liveReadout;
+
   const EnrollCaptureBottomBar({
     super.key,
     required this.validated,
@@ -270,6 +384,7 @@ class EnrollCaptureBottomBar extends StatelessWidget {
     required this.onRetry,
     this.recaptureSlot,
     this.onRecapture,
+    this.liveReadout,
   });
 
   @override
@@ -363,6 +478,25 @@ class EnrollCaptureBottomBar extends StatelessWidget {
                   children: terminalChrome,
                 ),
               ),
+            ],
+            // Live vitality readout (below the button slot, every state):
+            // latest measured liveness + guided target in tabular mono so
+            // digits never jitter the width. Always rendered when wired
+            // (never only-terminal) so the bar height is identical across
+            // mid-flow → saving → validated/error transitions.
+            if (liveReadout != null) ...[
+              const SizedBox(height: ProxSpacing.sm),
+              Builder(builder: (context) {
+                final c = ProximityColors.of(context);
+                return Text(
+                  liveReadout!,
+                  style: ProxType.monoCaption(
+                      color: c.contentSecondary),
+                  textAlign: TextAlign.center,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                );
+              }),
             ],
           ],
         ),

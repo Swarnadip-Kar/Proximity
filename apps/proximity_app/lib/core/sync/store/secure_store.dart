@@ -11,6 +11,8 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:proximity_storage/storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../../features/records/records_isolate.dart'
+    show decodeJsonListIsolate, encodeJsonIsolate;
 import '../../security/revocation_cache.dart' show RevocationHashStore;
 import '../../security/secure_store_options.dart';
 import 'record_helpers.dart';
@@ -27,20 +29,13 @@ class SecureDeviceStore implements DeviceStore {
   static const _kShowProfPhoto = 'prox.showprofphoto.v1.';
   static const _kCourseProfPhoto = 'prox.courseprofphoto.v1.';
   static const _kLastHost = 'prox.lasthost.v1';
-  final FlutterSecureStorage _secure;
-  // Hardened at-rest posture (PROXIMITY_SECURITY.md §3, F3): biometric-bound
-  // AES-GCM on Android (`enforceBiometrics:true`, `strongBiometricOnly`),
-  // this-device-only unsynced Keychain on iOS (`synchronizable:false`,
-  // `first_unlock_this_device`, `biometryCurrentSet`). Never revert to
-  // `const FlutterSecureStorage()` defaults — the default AndroidOptions
-  // allow device-credential fallback and the default IOSOptions are
-  // syncable/migratable. This is the ENROLLMENT doc store (prompt-gated);
-  // the HW seal DEK lives in the prompt-free `FlutterSealStore` (same FSS
-  // plugin, ungated options — gated instead by the 4h HW grant + face).
-  // The two instances MUST keep distinct Android `storageNamespace`s
-  // ('prox_enroll' here via SecureStoreOptions.aOpts vs 'prox_seal' there):
-  // different key ciphers sharing one namespace flip algorithm markers and
-  // trigger migrate/reset wipes of each other's data.
+  // Prompt-free Keystore/Keychain storage (see SecureStoreOptions): reads
+  // and writes NEVER pop a system prompt on any device. Explicit user
+  // presence lives one layer up ([UserPresenceGate], fired only from
+  // explicit user actions such as enrollment Save). Signing authority
+  // stays hardware-bound (HW DKey grant + live face + server-side claim);
+  // the enrollment doc is sealed-only, so at-rest readability without a
+  // prompt confers no signing ability.
   // Backup exclusion lives in AndroidManifest (`allowBackup=false`,
   // `fullBackupContent=false`) + res/xml/data_extraction_rules.xml.
   SecureDeviceStore({FlutterSecureStorage? secure})
@@ -49,6 +44,22 @@ class SecureDeviceStore implements DeviceStore {
               aOptions: SecureStoreOptions.aOpts,
               iOptions: SecureStoreOptions.iOpts,
             );
+
+  final FlutterSecureStorage _secure;
+
+  /// Honest, prompt-free copy for an unrecoverable secure-store write.
+  /// Never leaks the raw `PlatformException` + native stack to the UI.
+  /// Prefix kept stable: enrollment surfaces it by match.
+  StateError _secureStorePersistError() => StateError(
+        'Secure storage rejected the save (storage unavailable). '
+        'Try again — nothing already saved was lost.',
+      );
+
+  /// Honest copy for an unreadable secure-store read. Reads return null
+  /// on clean miss; anything else is unknown/retryable — never empty.
+  StateError _secureStoreReadError() => StateError(
+        'Secure storage is temporarily unreadable — try again.',
+      );
 
   /// Test-only view of the wired storage (lets tests assert the hardened
   /// options are actually passed, not just that the constants exist).
@@ -60,54 +71,70 @@ class SecureDeviceStore implements DeviceStore {
 
   @override
   Future<StoredEnrollment?> readEnrollment() async {
-    // Fail-open: unsigned simulator builds have no keychain (err -34018);
-    // a missing enrollment just means "enroll".
+    // Clean miss (or corrupt doc) reads as null — never throws for
+    // absence. A platform failure is unknown/retryable, never empty:
+    // callers park instead of pushing enrollment over possibly-existing
+    // data or minting a fresh identity.
     String? raw;
     try {
       raw = await _secure.read(key: _kEnroll);
     } catch (_) {
-      return null;
+      throw _secureStoreReadError();
     }
     if (raw == null) return null;
-    late final Map<String, dynamic> doc;
-    late final StoredEnrollment parsed;
     try {
-      doc = jsonDecode(raw) as Map<String, dynamic>;
-      parsed = StoredEnrollment.fromJson(doc);
+      return StoredEnrollment.fromJson(
+          jsonDecode(raw) as Map<String, dynamic>);
     } catch (_) {
+      // Fresh-only store: no raw-seed migration, corrupt docs read as
+      // absent (re-enroll) — same as before, minus the sealed-only
+      // comment that lived here.
       return null;
     }
-    // Fresh-only (security §2 F1): no raw-seed migration — the doc is
-    // sealed-only by construction. Unknown keys are ignored by fromJson.
-    return parsed;
   }
 
   @override
-  Future<void> writeEnrollment(StoredEnrollment e) =>
-      _secure.write(key: _kEnroll, value: jsonEncode(e.toJson()));
+  Future<void> writeEnrollment(StoredEnrollment e) async {
+    // Presence is confirmed one layer up ([UserPresenceGate], enrollment
+    // Save only) — the store itself never prompts, so background writes
+    // (prove-time pkD rebind, roll edits) stay silent by construction.
+    final payload = jsonEncode(e.toJson());
+    try {
+      await _secure.write(key: _kEnroll, value: payload);
+    } catch (_) {
+      // Nothing is cached — a later Save retries storage instead of
+      // believing an unpersisted doc. Raw platform text never surfaces.
+      throw _secureStorePersistError();
+    }
+  }
 
   @override
-  Future<void> clearEnrollment() => _secure.delete(key: _kEnroll);
+  Future<void> clearEnrollment() async {
+    try {
+      await _secure.delete(key: _kEnroll);
+    } catch (_) {}
+  }
 
   @override
   Future<List<ClassRecord>> readHistory() async {
     final prefs = await _prefs();
     final raw = prefs.getString(_kHistory);
     if (raw == null) return [];
+    // Bulk JSON decode off the main thread (this blob grows unboundedly);
+    // typed mapping stays here with the same corrupt-row skipping.
+    List<Map<String, Object?>> list;
     try {
-      final list = jsonDecode(raw) as List;
-      final out = <ClassRecord>[];
-      for (final e in list) {
-        try {
-          if (e is Map) {
-            out.add(ClassRecord.fromJson(Map<String, dynamic>.from(e)));
-          }
-        } catch (_) {}
-      }
-      return out;
+      list = await decodeJsonListIsolate(raw);
     } catch (_) {
       return [];
     }
+    final out = <ClassRecord>[];
+    for (final e in list) {
+      try {
+        out.add(ClassRecord.fromJson(Map<String, dynamic>.from(e)));
+      } catch (_) {}
+    }
+    return out;
   }
 
   @override
@@ -116,7 +143,7 @@ class SecureDeviceStore implements DeviceStore {
     final cur = await readHistory();
     cur.add(record);
     await prefs.setString(
-        _kHistory, jsonEncode(cur.map((e) => e.toJson()).toList()));
+        _kHistory, await encodeJsonIsolate(cur.map((e) => e.toJson()).toList()));
   }
 
   @override
@@ -215,7 +242,7 @@ class SecureDeviceStore implements DeviceStore {
     ];
     if (touched) {
       await prefs.setString(_kHistory,
-          jsonEncode(migrated.map((e) => e.toJson()).toList()));
+          await encodeJsonIsolate(migrated.map((e) => e.toJson()).toList()));
     }
     final catalog = await readCatalog();
     final ci = catalog.indexOf(oldName);
@@ -355,8 +382,8 @@ class SecureDeviceStore implements DeviceStore {
   @override
   Future<void> writeHistory(List<ClassRecord> records) async {
     final prefs = await _prefs();
-    await prefs.setString(
-        _kHistory, jsonEncode(records.map((e) => e.toJson()).toList()));
+    await prefs.setString(_kHistory,
+        await encodeJsonIsolate(records.map((e) => e.toJson()).toList()));
   }
 
   @override
@@ -446,16 +473,25 @@ class SecureDeviceStore implements DeviceStore {
 
   @override
   Future<String?> readInstallId() async {
+    // Clean miss reads as null (first run mints downstream). A platform
+    // failure is unknown — resolving null here would mint a FRESH
+    // install over existing data (identity fork), so it throws and the
+    // caller parks instead.
     try {
       return await _secure.read(key: _kInstall);
     } catch (_) {
-      return null;
+      throw _secureStoreReadError();
     }
   }
 
   @override
-  Future<void> writeInstallId(String id) =>
-      _secure.write(key: _kInstall, value: id);
+  Future<void> writeInstallId(String id) async {
+    try {
+      await _secure.write(key: _kInstall, value: id);
+    } catch (_) {
+      throw _secureStorePersistError();
+    }
+  }
 
   @override
   Future<Set<String>> readHiddenSessions() async {
@@ -575,12 +611,16 @@ class SecureDeviceStore implements DeviceStore {
         jsonEncode(records.map((e) => e.toJson()).toList()));
   }
 
-  /// H8 secure hash backend: the CRL integrity hash lives in the
-  /// biometric-bound secure store (same instance/options as the
-  /// enrollment doc), never the prefs sidecar.
+  /// H8 hash backend: intentionally the prefs sidecar (null), never the
+  /// secure store. A secure hash read/write is a platform call outside
+  /// any single-flight — on enroll/host setup it can race the enrollment
+  /// read. The CRL verdict is fail-open advisory anyway (mismatch forces
+  /// stale, never blocks marking), so the prefs sidecar suffices.
+  /// Deleted `SecureRevocationHashStore` with this override (no callers
+  /// need changing — they already pass this nullable getter straight
+  /// into `RevocationCache`).
   @override
-  RevocationHashStore get revocationHashStore =>
-      SecureRevocationHashStore(_secure);
+  RevocationHashStore? get revocationHashStore => null;
 
   static const _kProfPins = 'prox.profPins.v1';
 
@@ -685,30 +725,3 @@ class SecureDeviceStore implements DeviceStore {
   }
 }
 
-/// H8 [RevocationHashStore] backend (secure-store wiring): the CRL body
-/// hash lives in `flutter_secure_storage` under a dedicated key, so a
-/// prefs-only edit cannot go undetected (mismatch forces stale on load).
-/// Fail-open like every revocation path: read/write never throw (a locked
-/// keychain degrades to the prefs sidecar — detection preserved, the
-/// secure copy is best-effort hardening, not a gate).
-class SecureRevocationHashStore implements RevocationHashStore {
-  static const key = 'prox.revocation.v1.sha256.secure';
-  final FlutterSecureStorage _secure;
-  const SecureRevocationHashStore(this._secure);
-
-  @override
-  Future<String?> readHash() async {
-    try {
-      return await _secure.read(key: key);
-    } catch (_) {
-      return null;
-    }
-  }
-
-  @override
-  Future<void> writeHash(String sha256Hex) async {
-    try {
-      await _secure.write(key: key, value: sha256Hex);
-    } catch (_) {}
-  }
-}

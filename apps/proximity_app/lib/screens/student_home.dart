@@ -12,9 +12,11 @@
 // info dumps). Behavior is unchanged from the pre-split screen; only the
 // rendering moved.
 import 'dart:async';
+import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:proximity_ble/ble.dart';
 import 'package:proximity_transport/transport.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
@@ -24,12 +26,16 @@ import '../core/ble_radio.dart';
 import '../core/cloud_sync.dart';
 import '../core/device_store.dart';
 import '../core/platformx.dart';
+import '../core/relay_policy.dart';
 import '../core/student_driver.dart';
 import '../core/sync_hook.dart';
 import '../design/tokens.dart';
+import '../features/face_identity/liveness_gate.dart'
+    show LivenessUnreadableReason, kLivenessAcceptBrightness;
 import '../features/account/account_common.dart';
 import '../features/entry/entry_flow.dart';
 import '../features/mark/browse_classes.dart';
+import '../features/mark/browse_list.dart' show tileMarkedForRound;
 import '../features/mark/face_check.dart';
 import '../features/mark/manual_status.dart';
 import '../features/mark/mark_flow.dart';
@@ -89,6 +95,36 @@ bool mayAutoFaceFor({String? markedDisplay, required String display}) {
   return true;
 }
 
+/// Per-round trail label for one mark (pure): `R2 · HXK · 18:31:03`.
+/// [roundNo] is the ACTUAL in-visit round at mark time (gated probe) —
+/// never the count of marks so far, which mislabeled R2 as R1 whenever an
+/// earlier round was missed. [fallbackCount] (marks so far + 1) covers the
+/// unknown-round edge only.
+String roundTrailLabel({
+  required int roundNo,
+  required int fallbackCount,
+  required String detail,
+}) {
+  final n = roundNo > 0 ? roundNo : fallbackCount;
+  return 'R$n · $detail';
+}
+
+/// Browse-ordinal refresh rule for one gated /window probe (pure):
+/// cumulative Class N when the host serves it, else the live round —
+/// the same number the prof roster header shows. 0/unknown never
+/// refreshes (the caller keeps the previous number, never writes 0),
+/// and unreachable probes never refresh (a dead tick must not clobber
+/// a known number; the anonymous-clear stays the clearer).
+int? gatedProbeClassNoForTile({
+  required bool reachable,
+  required int classNo,
+  required int windowNo,
+}) {
+  if (!reachable) return null;
+  final n = classNo > 0 ? classNo : windowNo;
+  return n > 0 ? n : null;
+}
+
 class StudentHomeScreen extends ConsumerStatefulWidget {
   const StudentHomeScreen({super.key});
 
@@ -101,9 +137,10 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
   StudentPhase phase = StudentPhase.browsing;
   String listenStatus = '';
   String ackDetail = '';
-  // Marks collected this join, oldest first ('R1 · KQ7 · 10:04:12'):
-  // the waiting room shows the per-round trail, and the rewait uses the
-  // count for the next round label. Cleared on every fresh join.
+  // Marks collected this join, oldest first ('R2 · HXK · 18:31:03'):
+  // the waiting room shows the per-round trail. Each entry carries its
+  // ACTUAL in-visit round (see roundTrailLabel), never the mark count.
+  // Cleared on every fresh join.
   final List<String> _roundMarks = [];
   String infoDetail = '';
   // Wrong-org orgs from the latest receipt (feed the verdict card).
@@ -181,8 +218,22 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
   final Map<String, String> _profVerifyEmailByHost = {};
   // Live round numbers by `host:port` (same gated /window unicast —
   // browse tiles render the under-disc ordinal from these; 0/absent
-  // hides it). Refreshed on every backfill while reachable.
+  // hides it). Holds the CUMULATIVE Class N (prior sessions + in-visit
+  // round — the same number the prof roster header shows), not the raw
+  // round: the server sends `classNo` on open AND idle windows (legacy
+  // hosts fall back to `windowNo`). Refreshed on every backfill while
+  // reachable (even anonymous — the round never depends on the email)
+  // AND on every reachable waiting-room poll (the backfill alone is
+  // 15s-throttled and misses slow enterprise links; the 2s room poll
+  // already succeeds there with its 4s budget).
   final Map<String, int> _windowNoByHost = {};
+
+  // In-visit round numbers by `host:port` (same unicast, raw `windowNo` —
+  // 1-based within the visit). Browse tiles render `Round N` under the
+  // Class-N ordinal from these, and the per-round trail labels its R-number
+  // from the value at mark time (never the count of marks so far).
+  // 0/absent hides the line. Cleared with the host entries.
+  final Map<String, int> _roundNoByHost = {};
   // Email backfill throttle: one gated /window fetch per host per 15s
   // (same budget as the session heartbeat — solicitation stays cheap).
   final Map<String, DateTime> _emailFetchThrottle = {};
@@ -199,6 +250,15 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
   // the server dedupes already-marked re-proves idempotently). Entries
   // drop with their host (see _dropHostEntries); a new mark overwrites.
   final Map<String, String> _markedDisplayByHost = {};
+
+  // Same rounds keyed by visit + in-visit round (hint-only listings carry
+  // no display code on isolating APs, so the display match alone never
+  // fires there — see tileMarkedForRound). Entries are `'$classNo:$roundNo'`,
+  // recorded from the gated maps at mark time; cleared with the host
+  // entries. A retaken round (new display, same numbers) re-arms via the
+  // display rule. Non-empty entries imply a saved record, so the next
+  // visit's grown class number can never collide with them.
+  final Map<String, Set<String>> _markedClassNoByHost = {};
 
   /// Auto-advance gate for [target] showing [display]: false when this is
   /// the round already marked on this host (same display, both known).
@@ -232,7 +292,7 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
   // FaceCheckResult.livenessFailed). Reset on every face-check entry.
   bool _faceMismatchLiveness = false;
   // Automatic re-scans after unreadable/low-score verdicts: time-boxed
-  // (7s window, ~1s between bursts of 10 stills — the holder just keeps
+  // (7s window, ~0.6s between bursts of 5 stills — the holder just keeps
   // holding still, never taps retry), with a try-count backstop;
   // Cancel/back exits via the teardown guards. The retries run INSIDE the
   // open camera sheet (same preview, same controller — see the [accept]
@@ -254,11 +314,147 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
   // Samsung-style auto-start guard: the scan fires once per faceCheck
   // entry (post-frame); the manual button stays as fallback/retry.
   bool _autoFaceFired = false;
+
+  /// Fresh hands-free budget for one face-check session (7s window, ~1s
+  /// between bursts, try-count backstop). Call on every NEW session
+  /// (join, waiting entry, needs-review retry, explicit Scan tap) — never
+  /// on the in-session auto-retry re-pushes (they spend the budget).
+  /// Root cause of the stuck-after-first-fail: only joins reset
+  /// [_autoFaceTries], so a spent window left every later Scan single-shot
+  /// (instant park on the manual notice, no auto-retry) until rejoin.
+  void _resetFaceRetryBudget() {
+    _autoFaceTries = 0;
+    _autoFaceDeadline = null;
+    _modalExhausted = false;
+    _modalResult = null;
+    _autoFaceTimer?.cancel();
+    _autoFaceTimer = null;
+    faceNotice = '';
+  }
   // Single-flight for still-capture auto-fire + manual taps: concurrent
   // _scanFace calls never overlap captures (double-push would stack two
   // camera sheets). Second caller no-ops; Scan stays as fallback after
   // the in-flight scan settles.
   bool _scanBusy = false;
+  // Floating already-marked notice (overlay toast, never inline): the
+  // same-round hold must not push the class list down. Single-flight +
+  // tracked so rapid re-taps replace (never stack) and dispose always
+  // clears it.
+  OverlayEntry? _holdToast;
+  Timer? _holdToastTimer;
+
+  /// Shows the already-marked hold as a floating card pinned just above
+  /// the bottom navigation bar (never in the scroll list, never over the
+  /// app bar): auto-dismisses in 3s, tap dismisses sooner. Real join
+  /// errors keep using the inline [joinError] banner.
+  void _showMarkedHold() {
+    _holdToastTimer?.cancel();
+    _holdToast?.remove();
+    _holdToast = null;
+    if (!mounted) return;
+    late final OverlayEntry entry;
+    entry = OverlayEntry(
+      builder: (ctx) {
+        final c = ProximityColors.of(ctx);
+        return Positioned(
+          // System padding + bar height + margin: floats just above the
+          // shell's bottom navigation, pushing no content.
+          bottom: MediaQuery.of(ctx).padding.bottom +
+              kBottomNavigationBarHeight +
+              16,
+          left: ProxSpacing.screenMargin,
+          right: ProxSpacing.screenMargin,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () {
+              _holdToastTimer?.cancel();
+              entry.remove();
+              if (_holdToast == entry) _holdToast = null;
+            },
+            child: Material(
+              color: Colors.transparent,
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: ProxSpacing.md,
+                  vertical: ProxSpacing.sm,
+                ),
+                decoration: BoxDecoration(
+                  color: c.surfaceRaised,
+                  borderRadius: ProxRadii.cardSpecRadius,
+                  border: Border.all(
+                    color: c.statusMarked.withValues(alpha: 0.45),
+                  ),
+                  boxShadow: [c.elevationSheet],
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.check_circle_outline,
+                      size: 20,
+                      color: c.statusMarked,
+                    ),
+                    const SizedBox(width: ProxSpacing.sm),
+                    Expanded(
+                      child: Text(
+                        'Already marked for this round — '
+                        'stay put for the next one.',
+                        style: ProxType.body(color: c.contentPrimary),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+    _holdToast = entry;
+    try {
+      Overlay.of(context).insert(entry);
+    } catch (_) {
+      _holdToast = null;
+      return;
+    }
+    _holdToastTimer = Timer(const Duration(seconds: 3), () {
+      try {
+        entry.remove();
+      } catch (_) {}
+      if (_holdToast == entry) _holdToast = null;
+    });
+  }
+  // Tracked hands-free re-push timer (legacy capturers without in-modal
+  // [accept] support only): cancelled on every teardown/dispose/reset so
+  // no stale re-push fires after Cancel/Back/dispose (the in-modal path
+  // owns its own window and never uses this).
+  Timer? _autoFaceTimer;
+  // True while the still-capture sheet is on the navigator (set around
+  // the awaited [StillCapturer.capture] call): the backgrounding handler
+  // pops it best-effort so the camera never keeps running behind Paused.
+  bool _faceSheetOpen = false;
+  // Tracked hands-free re-push (legacy capturers only — see
+  // [_autoFaceTimer]): run-guarded + identity-guarded like every other
+  // timer in this host, so a stale retry can never scan after Cancel,
+  // rejoin, account switch, or dispose.
+  void _scheduleFaceRetry(
+      Duration gap, ClassBeacon target, String scanEmail, int run) {
+    _autoFaceTimer?.cancel();
+    _autoFaceTimer = Timer(gap, () {
+      if (!mounted || run != _runId || phase != StudentPhase.faceCheck) {
+        return;
+      }
+      final retryLinked = _readLinked();
+      final retryAcct = _readAccount();
+      if (retryLinked == null ||
+          retryLinked.gmail.trim().toLowerCase() != scanEmail ||
+          !_identityMatchesCurrent(retryAcct, retryLinked)) {
+        return;
+      }
+      _scanFace(target, retryLinked);
+    });
+  }
   // In-modal verify handoff (see _scanFace): the open camera sheet runs
   // checkFaceAny per burst via its [accept] callback and caches the latest
   // verdict here, so the preview never tears down between auto-retries.
@@ -271,6 +467,13 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
   bool _modalExhausted = false;
   // Transient verdict note on the face-check screen (inconclusive scans).
   String faceNotice = '';
+
+  /// Flash assist for the next marking sheet: true when the last verdict
+  /// read dim (see the inconclusive arm below), so the retry captures lit
+  /// instead of spinning dark again. Assigned on every inconclusive (true
+  /// or false per latest evidence) and cleared on terminal verdicts +
+  /// fresh joins — a stale dark flag can never leak into a later session.
+  bool _dimAssist = false;
 
   // BLE-hint listings (professor host:port heard over radio, probed once,
   // listed on answer). Merged with broadcast beacons in [_allLive].
@@ -290,6 +493,11 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
   // APs while BLE-hinted classes still list (hint+probe rung). True means
   // the list below is hint-only — never a silent empty state.
   bool _broadcastBlocked = false;
+
+  /// Session latch for the banner above: once ANY class has listed, the
+  /// notice stays suppressed for the rest of the session — it explained
+  /// the empty state, and must not nag over a working list.
+  bool _seenAnyLive = false;
   // Live-refresh: recompute the merged list every 2s so classes that
   // stopped advertising disappear on their 6s expiry without any tap.
   Timer? _refreshTimer;
@@ -358,8 +566,29 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
     try {
       final engine = ref.read(bleEngineProvider);
       engine.onIpHintHeard = _onBleIpHint;
-      engine.relayEnabled = true;
-      BleLog.log(ProxLogTags.mesh, 'mesh on (student relay armed)');
+      // Async policy (one cached channel read): passive devices never
+      // arm the relay; everyone else relays from browse onward. The scan
+      // below starts immediately — relay arming landing a hop later is
+      // harmless (nothing to re-air until a challenge is heard).
+      unawaited(() async {
+        bool passive = false;
+        try {
+          passive = await shouldRelayPassively();
+        } catch (_) {
+          passive = false;
+        }
+        if (!mounted) return;
+        try {
+          engine.applyRelayPolicy(lowPower: passive);
+          if (passive) {
+            BleLog.log(
+                ProxLogTags.mesh, 'mesh passive (listen only, no relay)');
+          } else {
+            engine.relayEnabled = true;
+            BleLog.log(ProxLogTags.mesh, 'mesh on (student relay armed)');
+          }
+        } catch (_) {}
+      }());
       Future(() async {
         var ok = true;
         try {
@@ -374,7 +603,10 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
           return;
         }
         try {
-          await engine.startScanning(deferIfNotReady: true);
+          // Browse/discovery scan: low duty (balanced) — the class appears
+          // via 10s rotations + 2s beacons, so max duty buys nothing here.
+          // Listen/prove escalates to low-latency (see student_driver).
+          await engine.startScanning(deferIfNotReady: true, lowDuty: true);
         } catch (_) {}
       });
     } catch (_) {}
@@ -395,17 +627,19 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
       try {
         if (phase == StudentPhase.browsing) {
           final live = _allLive();
-          if (_liveKeys(live) != _liveKeys(_live)) {
+          if (_liveFp(live) != _liveFp(_live)) {
             setState(() => _live = live);
           }
           // Browse scan watchdog: a platform scan can die silently while
           // reporting active (observed live: hints stop for minutes, class
-          // never lists). 30s with zero sightings → one quiet re-arm; a
-          // truly quiet room costs nothing more.
+          // never lists). 30s + 0-5s jitter with zero sightings → one quiet
+          // re-arm (jitter desyncs 500 phones from restarting in lockstep).
           try {
+            final jitter =
+                Duration(seconds: 30 + Random.secure().nextInt(6));
             await ref
                 .read(bleEngineProvider)
-                .restartScanIfSilent(const Duration(seconds: 30));
+                .restartScanIfSilent(jitter);
           } catch (_) {}
         } else if (phase == StudentPhase.waiting && _waitingTarget != null) {
           final waiting = _waitingTarget!;
@@ -438,8 +672,40 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
     });
   }
 
-  static String _liveKeys(List<LiveClass> live) =>
-      live.map((c) => '${c.last.key}:${c.last.windowOpen}').join(',');
+  /// Pure core of [_liveFp] (same field order, injected maps) so the
+  /// fingerprint rule stays unit-testable without a widget harness.
+  static String _liveFpForTestOnly(
+    List<LiveClass> live,
+    Map<String, String> verifyByHost,
+    Map<String, int> windowNoByHost,
+    Map<String, int> roundNoByHost,
+    Map<String, String> emailByHost,
+    Map<String, String> photoByHost,
+  ) {
+    final sb = StringBuffer();
+    for (final c in live) {
+      final k = c.last.key;
+      sb.write('$k:${c.last.windowOpen}:'
+          '${verifyByHost[k] ?? ''}:${windowNoByHost[k] ?? 0}:'
+          '${roundNoByHost[k] ?? 0}:'
+          '${emailByHost[k] ?? ''}:${photoByHost[k] ?? ''};');
+    }
+    return sb.toString();
+  }
+
+  /// Browse-list fingerprint for the 2s live-refresh (verify/class realtime
+  /// fix): the old key (host + open flag) missed in-place tile updates, so
+  /// Verified flips, class-number increments and email/photo arrivals never
+  /// rebuilt the list until an unrelated join/leave. Folds every rendered
+  /// tile field in so any of them rebuilds the list within one tick, with
+  /// no pull-to-refresh.
+  String _liveFp(List<LiveClass> live) => _liveFpForTestOnly(
+      live,
+      _profVerifyByHost,
+      _windowNoByHost,
+      _roundNoByHost,
+      _gatedEmailByHost,
+      _gatedPhotoByHost);
 
   Future<void> _loadLastHost() async {
     // Last joined IP pre-fills the field (nothing to re-tap): it opens
@@ -501,6 +767,14 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
   /// re-probing pending hints until they answer or age out.
   Future<void> _onBleIpHint(String host, int port) async {
     final key = '$host:$port';
+    // Session-acked hosts are owned by the 15s heartbeat (re-probe, fail
+    // counting, drop — see _refreshSessions): a repeat hint carries no new
+    // information, so skip the redundant TLS probe + jitter + rebuild.
+    // Observed live: an idle class re-hinted every few seconds had every
+    // nearby phone re-probing it each 10s throttle window (~6 extra TLS
+    // handshakes/min/phone plus a browse rebuild per cycle). New and
+    // pending hosts fall through to the probe below.
+    if (_sessionAck.containsKey(key)) return;
     final now = DateTime.now().toUtc();
     final last = _bleHintThrottle[key];
     if (last != null && now.difference(last) < const Duration(seconds: 10)) {
@@ -508,6 +782,14 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
     }
     _bleHintThrottle[key] = now;
     BleLog.log(ProxLogTags.ble, 'IP hint $key — gated probe…');
+    // Herd de-sync: 500 phones hearing the same relayed hint would
+    // otherwise probe the professor HTTPS in lockstep (self-inflicted
+    // 429s + SYN burst on isolating APs). 0-800ms jitter spreads it.
+    try {
+      await Future.delayed(
+          Duration(milliseconds: Random.secure().nextInt(801)));
+    } catch (_) {}
+    if (!mounted) return;
     String missReason = 'unreachable';
     final hit = await probeHost(host, port,
         verboseMisses: true, onMiss: (r) => missReason = r, org: _myOrg());
@@ -574,13 +856,30 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
       if (!mounted || !probe.reachable) return;
       final email = probe.profEmail.trim().toLowerCase();
       final photo = probe.profPhoto.trim();
+      // Cumulative Class N both sides render (server `classNo` on open +
+      // idle; legacy hosts omit it → raw round). 0 = unknown/fresh with no
+      // history → ordinal hides, exactly like the prof header.
+      final classNo =
+          probe.classNo > 0 ? probe.classNo : probe.windowNo;
       var changed = false;
+      // The round numbers never depend on identity: update them even when
+      // the host serves NO email (anonymous/legacy) so the ordinals match
+      // the prof header instead of vanishing.
+      if (_windowNoByHost[key] != classNo) {
+        _windowNoByHost[key] = classNo;
+        changed = true;
+      }
+      if (_roundNoByHost[key] != probe.windowNo) {
+        _roundNoByHost[key] = probe.windowNo;
+        changed = true;
+      }
       if (email.isEmpty) {
         // Reachable host serving NO identity (signed-out/anonymous host —
         // sign-out ends hosting, but a lingering server may answer one
         // more poll first): drop any cached identity so tiles stop
         // showing the previous professor's email/photo/verified tag.
-        // Legacy hosts never populate these maps — no-op for them.
+        // Legacy hosts never populate these maps — no-op for them. The
+        // class number above is KEPT (it still identifies the round).
         if (_gatedEmailByHost.remove(key) != null) {
           changed = true;
           BleLog.log(ProxLogTags.lan,
@@ -589,12 +888,7 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
         if (_gatedPhotoByHost.remove(key) != null) changed = true;
         if (_profVerifyByHost.remove(key) != null) changed = true;
         _profVerifyEmailByHost.remove(key);
-        if (_windowNoByHost.remove(key) != null) changed = true;
       } else {
-        if (_windowNoByHost[key] != probe.windowNo) {
-          _windowNoByHost[key] = probe.windowNo;
-          changed = true;
-        }
         if (_gatedEmailByHost[key] != email) {
           _gatedEmailByHost[key] = email;
           changed = true;
@@ -667,7 +961,9 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
     _profVerifyByHost.remove(key);
     _profVerifyEmailByHost.remove(key);
     _markedDisplayByHost.remove(key);
+    _markedClassNoByHost.remove(key);
     _windowNoByHost.remove(key);
+    _roundNoByHost.remove(key);
     _emailFetchThrottle.remove(key);
   }
 
@@ -678,6 +974,8 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
     if (!mounted) return;
     _dropInnerBackEntry();
     _stopRoomTimers();
+    _autoFaceTimer?.cancel();
+    _autoFaceTimer = null;
     _waitingTarget = null;
     _roomWindowOpen = false;
     _connected = false;
@@ -767,8 +1065,17 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
 
   /// Offline-first auto-verify drain: first-seen prof emails queued while
   /// offline get a live direct fetch (online only) and their tile captions
-  /// flip to verified without a rejoin. Never throws; no-ops offline.
+  /// flip to verified without a rejoin. Runs in EVERY phase (the 15s
+  /// session timer + resume both funnel here, browsing and waiting alike),
+  /// never throws; no-ops offline. When the waiting room's email verifies,
+  /// its provisional unverified banner clears live too — the honest
+  /// pre-prove state with cached pins is silence, never a verified claim
+  /// (the prove-time Sig_p check owns verified). Single-flight: room entry,
+  /// the session timer and resume can overlap.
+  bool _drainBusy = false;
   Future<void> _drainProfVerifyQueue() async {
+    if (_drainBusy) return;
+    _drainBusy = true;
     try {
       final driver = ref.read(studentDriverProvider);
       if (driver is! RealStudentDriver) return;
@@ -788,16 +1095,34 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
           }
         }
       }
-      if (changed && phase == StudentPhase.browsing && mounted) {
+      // Waiting-room convergence: the provisional first-seen banner for
+      // this room's email clears now that pins are cached (prove-time
+      // verdicts still win when present — see _waitingVerification).
+      final roomEmail = _roomProfEmail.trim().toLowerCase();
+      if (roomEmail.isNotEmpty && verdicts.containsKey(roomEmail)) {
+        if (_waitingCacheVerdict != null) {
+          _waitingCacheVerdict = null;
+          changed = true;
+        }
+      }
+      if (changed &&
+          mounted &&
+          (phase == StudentPhase.browsing ||
+              phase == StudentPhase.waiting)) {
         setState(() => _live = _allLive());
       }
     } catch (_) {}
+    finally {
+      _drainBusy = false;
+    }
   }
 
   Future<void> _refreshSessions() async {
+    // Auto-verify runs in every phase (a waiting room converges without a
+    // rejoin); the heartbeat probes below stay browse-only.
+    unawaited(_drainProfVerifyQueue());
     if (!mounted || phase != StudentPhase.browsing) return;
     // 15s backstop also drains the prof auto-verify queue (online only).
-    unawaited(_drainProfVerifyQueue());
     // Drop stale pending hints (heard >2 min ago, never answered).
     final now0 = DateTime.now().toUtc();
     _pendingHints
@@ -923,6 +1248,11 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
     }
     final out = byKey.values.toList()
       ..sort((a, b) => a.firstSeen.compareTo(b.firstSeen));
+    // Session latch for the broadcast-blocked banner: once ANY class has
+    // listed, the notice explained the empty state and stays suppressed
+    // for the rest of the session — it must not nag over a working list.
+    if (out.isNotEmpty) _seenAnyLive = true;
+    _broadcastBlocked = _broadcastBlocked && !_seenAnyLive;
     // Gated email backfill for newly listed matching hosts (cheap,
     // throttled — see _backfillGatedEmail): browse tiles render the Gmail
     // once the unicast lands, without any tap.
@@ -966,6 +1296,14 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
     _runId++;
     _refreshTimer?.cancel();
     _sessionTimer?.cancel();
+    _autoFaceTimer?.cancel();
+    _autoFaceTimer = null;
+    _holdToastTimer?.cancel();
+    _holdToastTimer = null;
+    try {
+      _holdToast?.remove();
+    } catch (_) {}
+    _holdToast = null;
     for (final t in _hintRetryTimers) {
       t.cancel();
     }
@@ -1031,7 +1369,19 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
     if (backgrounded &&
         (phase == StudentPhase.listening || phase == StudentPhase.faceCheck)) {
       _runId++;
+      _autoFaceTimer?.cancel();
+      _autoFaceTimer = null;
       BleLog.log(ProxLogTags.state, 'backgrounded during $phase → paused');
+      // The still-capture sheet is a pushed route above this state machine:
+      // phase guards alone would leave the camera running behind Paused
+      // until the burst ends. Pop it best-effort — the awaiting capture
+      // resolves null and the teardown guards drop the result.
+      if (_faceSheetOpen) {
+        _faceSheetOpen = false;
+        try {
+          if (mounted) unawaited(Navigator.of(context).maybePop());
+        } catch (_) {}
+      }
       if (mounted) setState(() => phase = StudentPhase.paused);
     }
     // Sync-on-reconnect trigger: a resume may be a reconnect (the app-wide
@@ -1121,14 +1471,24 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
       // Account-switch race: the stored enrollment already belongs to the
       // new account but linked has not relinked yet. One fail-soft relink
       // attempt before refusing (never throws, never touches providers on
-      // a dead screen).
+      // a dead screen). A read failure is NOT "unenrolled" — it gets a
+      // retry copy, never the enroll push.
       if (acct != null) {
+        var relinkError = false;
         try {
-          await relinkLinkedIdentity(ref, acct);
+          relinkError =
+              await attemptUnlockIdentity(ref, acct) ==
+                  UnlockOutcome.error;
         } catch (_) {}
         if (!mounted) return false;
         acct = _readAccount();
         linked = _readLinked();
+        if (relinkError && !_identityMatchesCurrent(acct, linked)) {
+          if (!mounted) return false;
+          setState(() => joinError = 'Couldn’t check the enrollment on '
+              'this device — try joining again.');
+          return false;
+        }
       }
       if (!_identityMatchesCurrent(acct, linked)) {
         if (!mounted) return false;
@@ -1211,15 +1571,26 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
       {String? profName, String? org}) async {
     if (!await _checkJoinGates()) return;
     if (!mounted) return;
+    // Optimistic advance: face check paints at once (old path awaited
+    // prewarmRadio before setState, freezing the tap). Prewarm continues
+    // in background and overlaps the camera open.
+    setState(() {
+      joinError = '';
+      phase = StudentPhase.faceCheck;
+      _dimAssist = false;
+      _faceAttempts = 0;
+      _faceMismatchLiveness = false;
+      _resetFaceRetryBudget();
+      if (profName != null) _roomProf = profName.trim();
+      if (org != null) _roomOrg = org.trim();
+    });
+    // First back press from here returns to the class list (entry held
+    // once per join; re-entry from waiting is a null-guarded no-op).
+    _pushInnerBackEntry();
+    unawaited(ref.read(studentDriverProvider).prewarmRadio().catchError((_) {}));
+    if (!mounted) return;
     // NOTE: unknown/unavailable stacks proceed; real radio errors surface
     // from the scan/prove operations themselves (Bug 1).
-    // Pre-warm scanning only (no challenge wait yet — it is armed after
-    // the face passes, so tests ending at faceCheck stay timer-clean and a
-    // pre-face token can never leak into the proof).
-    try {
-      await ref.read(studentDriverProvider).prewarmRadio();
-    } catch (_) {}
-    if (!mounted) return;
     // The prewarm gap may have outlived an account switch/sign-out: resolve
     // the CURRENT identity again and refuse rather than entering face check
     // with a stale/missing identity.
@@ -1233,20 +1604,6 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
     }
     BleLog.log(ProxLogTags.nav,
         'live window for ${target.host}:${target.port} → face check');
-    setState(() {
-      joinError = '';
-      phase = StudentPhase.faceCheck;
-      _faceAttempts = 0;
-      _faceMismatchLiveness = false;
-      _autoFaceTries = 0;
-      _autoFaceDeadline = null;
-      faceNotice = '';
-      if (profName != null) _roomProf = profName.trim();
-      if (org != null) _roomOrg = org.trim();
-    });
-    // First back press from here returns to the class list (entry held
-    // once per join; re-entry from waiting is a null-guarded no-op).
-    _pushInnerBackEntry();
     final linked = _readLinked();
     final acct = _readAccount();
     if (linked != null && _identityMatchesCurrent(acct, linked)) {
@@ -1289,27 +1646,10 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
           () => joinError = 'Enroll this device first — identity is required.');
       return;
     }
-    try {
-      await ref.read(studentDriverProvider).prewarmRadio();
-    } catch (_) {}
-    if (!mounted) return;
-    // Prewarm gap may have outlived a switch: re-resolve before opening the
-    // room so presence never files as a stale identity.
-    linked = _readLinked();
-    acct = _readAccount();
-    if (linked == null || !_identityMatchesCurrent(acct, linked)) {
-      if (!mounted) return;
-      setState(
-          () => joinError = 'Enroll this device first — identity is required.');
-      return;
-    }
+    // Optimistic waiting room: paint Connected-waiting at once (old path
+    // awaited prewarmRadio before setState, freezing the tap). Prewarm
+    // runs in background; presence follows.
     _stopRoomTimers();
-    // New room generation: any probe still in flight from a previous room
-    // (rewaits re-enter here without leaving the flow) carries the old run
-    // and its result is dropped in _pollRoomOnce — stale results must not
-    // clobber the fresh room's Connected state. Also releases the previous
-    // generation's poll guard (its finally is run-checked and won't clear
-    // the new room's flag).
     final run = ++_runId;
     _roomPollBusy = false;
     BleLog.log(ProxLogTags.nav, 'waiting room ${target.host}:${target.port}');
@@ -1323,28 +1663,31 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
       _roomProfPhoto = '';
       _roomWindowOpen = false;
       _roomClass = target.classLabel;
-      // Empty-vs-null: rewait passes the current (possibly stale '')
-      // values back — a blank must fall through to the live fallbacks
-      // (gated email cache / beacon target org) instead of pinning blank
-      // over them. Fresh typed-IP joins pass null and clear as before.
       _roomProf = profName?.trim() ?? '';
       _roomProfEmail = (profEmail == null || profEmail.trim().isEmpty)
           ? cachedEmail
           : profEmail;
-      _roomOrg =
-          (org == null || org.trim().isEmpty) ? target.org : org;
+      _roomOrg = (org == null || org.trim().isEmpty) ? target.org : org;
       phase = StudentPhase.waiting;
       _faceAttempts = 0;
       _faceMismatchLiveness = false;
-      _autoFaceTries = 0;
-      _autoFaceDeadline = null;
+      _resetFaceRetryBudget();
       _waitingCacheVerdict = null;
       _waitingCacheEmail = '';
-      faceNotice = '';
     });
-    // First back press from here returns to the class list (entry held
-    // once per join; round rewaits re-enter safely via the null guard).
     _pushInnerBackEntry();
+    unawaited(ref.read(studentDriverProvider).prewarmRadio().catchError((_) {}));
+    if (!mounted) return;
+    // Prewarm gap may have outlived a switch: re-resolve before presence
+    // so presence never files as a stale identity.
+    linked = _readLinked();
+    acct = _readAccount();
+    if (linked == null || !_identityMatchesCurrent(acct, linked)) {
+      if (!mounted) return;
+      setState(
+          () => joinError = 'Enroll this device first — identity is required.');
+      return;
+    }
     // Instant provisional banner when the gated email is already cached
     // for this host (the 2s poll re-lands it anyway — this just skips the
     // first-tick delay).
@@ -1352,6 +1695,9 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
     if (entryEmail.isNotEmpty) {
       _waitingCacheEmail = entryEmail;
       unawaited(_refreshWaitingCacheVerdict(entryEmail, run, target));
+      // Verify now instead of at the next 15s tick (single-flight inside):
+      // a queued first-seen email flips within seconds of joining the room.
+      unawaited(_drainProfVerifyQueue());
     }
     // Join identity for stale-switch guards below: timers/probes must never
     // file presence or flip state as a previous account after a rapid
@@ -1534,6 +1880,7 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
         _profVerifyByHost.remove(key);
         _profVerifyEmailByHost.remove(key);
         _windowNoByHost.remove(key);
+        _roundNoByHost.remove(key);
         BleLog.log(ProxLogTags.lan,
             'host $key went anonymous — room identity cleared');
       }
@@ -1559,6 +1906,29 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
           _roomDisplay = probe.display.trim();
         }
         if (probe.classLabel.isNotEmpty) _roomClass = probe.classLabel;
+        // Class-number reliability: feed the browse ordinal map from the
+        // 2s room poll too (not just the 15s backfill) — this poll
+        // already succeeds on slow enterprise links with its 4s budget
+        // and holds across 429s. Reachable-known only (see
+        // gatedProbeClassNoForTile); the anonymous-clear above stays the
+        // clearer, so identity-less rooms never resurrect a number here
+        // (the backfill keeps its anonymous-tolerant browse behavior).
+        if (email.isNotEmpty) {
+          final tileNo = gatedProbeClassNoForTile(
+            reachable: probe.reachable,
+            classNo: probe.classNo,
+            windowNo: probe.windowNo,
+          );
+          if (tileNo != null) {
+            _windowNoByHost['${target.host}:${target.port}'] = tileNo;
+          }
+          // In-visit round for the tile + trail (same reachable-known gate
+          // as the class number above).
+          if (probe.reachable && probe.windowNo > 0) {
+            _roundNoByHost['${target.host}:${target.port}'] =
+                probe.windowNo;
+          }
+        }
         if (email.isNotEmpty) _roomProfEmail = email;
         if (probe.profPhoto.trim().isNotEmpty) {
           _roomProfPhoto = probe.profPhoto.trim();
@@ -1636,7 +2006,10 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
   Future<void> _scanFace(ClassBeacon target, LinkedIdentity linked) async {
     // Single-flight: concurrent auto-fire + manual taps never overlap
     // captures (double-push would stack two camera sheets).
-    if (_scanBusy) return;
+    if (_scanBusy) {
+      BleLog.log(ProxLogTags.face, 'face scan already running — tap ignored');
+      return;
+    }
     _scanBusy = true;
     try {
       // Manual tap before the post-frame callback must not double-push.
@@ -1672,10 +2045,82 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
     // [accept] support (tests) pop at once and the caller verifies below.
     _modalResult = null;
     _modalExhausted = false;
-    final paths = await ref.read(stillCapturerProvider).capture(
+    // Marking live line (see [StillCapturer.liveReadout]): host-owned,
+    // updated from each per-still + burst verdict below, disposed after
+    // the sheet pops. Starts empty (the sheet reserves the line).
+    final liveReadout = ValueNotifier<String>('');
+    void markReadout() {
+      final drv = ref.read(studentDriverProvider);
+      liveReadout.value = FaceCheckView.markLiveReadout(
+        vitality: drv.lastLivenessScore,
+        brightness: drv.lastLivenessBrightness,
+      );
+    }
+    // The sheet push itself can throw (dead context, plugin channel
+    // error): without this try the throw escapes as an unhandled async
+    // error AND skips the readout dispose below. Failed opens park on a
+    // retry notice — nothing consumed, nothing signed.
+    List<String>? paths;
+    _faceSheetOpen = true;
+    try {
+      paths = await ref.read(stillCapturerProvider).capture(
       context,
       captures: kMarkingLivenessCaptures,
       autoFire: true,
+      // Flash-assisted retry: the previous verdict read dim, so this sheet
+      // captures lit (ring + max brightness, restored after) with the dim
+      // prompt instead of the default copy.
+      assist: _dimAssist,
+      prompt: _dimAssist ? FaceCheckView.markDimPrompt : null,
+      liveReadout: liveReadout,
+      // Per-still early exit: each still is liveness-probed + verified
+      // while the next capture runs (serial scoring gate in the sheet —
+      // at most one plugin call in flight, ever). A full pass pops after
+      // ~1–2 stills instead of the whole burst; anything else (spoof,
+      // near-miss, mismatch, unreadable) keeps capturing to the burst
+      // budget, where the whole-burst [accept] below resolves terminally
+      // exactly as before — same verdicts, same single attempt burn.
+      acceptStill: (path) async {
+        // Phase left (background → paused, Cancel/Back): pop with the
+        // paths so far instead of capturing behind the next screen — the
+        // teardown guards below drop the burst. Identity mismatches keep
+        // capturing (transient provider reads must not kill the burst).
+        if (!mounted || phase != StudentPhase.faceCheck) return true;
+        var inModal = _readLinked();
+        var inModalAcct = _readAccount();
+        if (inModal == null ||
+            inModal.gmail.trim().toLowerCase() != scanEmail ||
+            !_identityMatchesCurrent(inModalAcct, inModal)) {
+          return false;
+        }
+        FaceCheckResult res;
+        try {
+          res =
+              await ref.read(studentDriverProvider).checkFaceAny([path]);
+        } on StateError {
+          _modalResult = const FaceCheckResult(FaceMatch.blocked);
+          return true;
+        } catch (_) {
+          // Transient non-StateError (never the records-only block):
+          // keep capturing — the burst budget still bounds the sheet.
+          return false;
+        }
+        // Live line for the open sheet (score + brightness of this still).
+        markReadout();
+        if (!mounted || phase != StudentPhase.faceCheck) return true;
+        inModal = _readLinked();
+        inModalAcct = _readAccount();
+        if (inModal == null ||
+            inModal.gmail.trim().toLowerCase() != scanEmail ||
+            !_identityMatchesCurrent(inModalAcct, inModal)) {
+          return false;
+        }
+        if (res.match == FaceMatch.pass) {
+          _modalResult = res;
+          return true;
+        }
+        return false;
+      },
       accept: (burst) async {
         if (!mounted || phase != StudentPhase.faceCheck) return true;
         var inModal = _readLinked();
@@ -1691,7 +2136,13 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
         } on StateError {
           _modalResult = const FaceCheckResult(FaceMatch.blocked);
           return true;
+        } catch (_) {
+          // Transient non-StateError (never the records-only block):
+          // keep capturing — the burst budget still bounds the sheet.
+          return false;
         }
+        // Live line for the open sheet (winning still of this burst).
+        markReadout();
         if (!mounted || phase != StudentPhase.faceCheck) return true;
         inModal = _readLinked();
         inModalAcct = _readAccount();
@@ -1743,13 +2194,43 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
       },
       acceptWindow: _autoFaceWindow,
       acceptGap: _autoFaceGap,
-    );
+      );
+    } catch (e) {
+      BleLog.log(ProxLogTags.face, 'face capture open failed: $e');
+      if (mounted && phase == StudentPhase.faceCheck) {
+        setState(() => faceNotice =
+            'Could not open the camera — tap Scan to try again.');
+      }
+      return;
+    } finally {
+      // Sheet popped (or never opened): the live line has no listeners
+      // left. Finally, so failed opens never leak the notifier.
+      _faceSheetOpen = false;
+      liveReadout.dispose();
+    }
     // Mounted-before-ref + back/teardown guard: Cancel/Back/system-back
     // leaves faceCheck during the camera UI — never verify or prove after it.
+    // A null burst is Cancel OR a denied permission (both pop null): a
+    // denied permission names the fix, a plain Cancel stays silent.
     if (paths == null ||
         paths.isEmpty ||
         !mounted ||
         phase != StudentPhase.faceCheck) {
+      if (paths == null && mounted && phase == StudentPhase.faceCheck) {
+        PermissionStatus? camStatus;
+        try {
+          camStatus = await Permission.camera.status;
+        } catch (_) {
+          camStatus = null;
+        }
+        if (camStatus != null &&
+            !camStatus.isGranted &&
+            mounted &&
+            phase == StudentPhase.faceCheck) {
+          setState(() => faceNotice =
+              'Camera permission is needed for the face check — allow it in settings, then tap Scan.');
+        }
+      }
       return;
     }
     // Capture gap may have outlived a switch/sign-out: never verify or prove
@@ -1773,6 +2254,15 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
       setState(() => faceNotice =
           'Marking needs the mobile app (Android/iOS) — this device is records-only.');
       return;
+    } catch (e) {
+      // Non-StateError (channel/platform failure outside the driver's
+      // fail-closed mapping): park on an inconclusive-grade retry notice —
+      // never a crash, never an attempt burn.
+      BleLog.log(ProxLogTags.face, 'face verify ERROR: $e');
+      if (!mounted || phase != StudentPhase.faceCheck) return;
+      setState(() => faceNotice =
+          FaceCheckView.inconclusiveNotice(dim: false, retrying: false));
+      return;
     }
     // CheckFace gap may have outlived Cancel/Back — same teardown guard.
     if (!mounted || phase != StudentPhase.faceCheck) return;
@@ -1787,12 +2277,16 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
       case FaceMatch.pass:
         BleLog.log(ProxLogTags.face, 'face pass — continuing to proving');
         if (!mounted) return;
+        _dimAssist = false;
         setState(() => faceNotice = '');
         // C5: holder evidence travels as the check object, never raw
         // doubles — the SK-use gate was stamped ONLY by the [checkFace]
         // above, and the listen binds this object's scores.
         await _listenWithCheck(target, fresh, res);
       case FaceMatch.mismatch:
+        // Terminal verdict (burns below): a stale dark flag must not leak
+        // into any later sheet.
+        _dimAssist = false;
         // Low-vitality legacy path (no in-modal stay): don't burn on the
         // first low burst — retry hands-free in the 7s window like
         // inconclusive. Spent windows (in-modal _modalExhausted, or the
@@ -1815,17 +2309,7 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
             if (!mounted) return;
             setState(() => faceNotice =
                 'Scan unclear — hold still, retrying automatically…');
-            Future.delayed(lowGap, () {
-              if (!mounted || phase != StudentPhase.faceCheck) return;
-              final retryLinked = _readLinked();
-              final retryAcct = _readAccount();
-              if (retryLinked == null ||
-                  retryLinked.gmail.trim().toLowerCase() != scanEmail ||
-                  !_identityMatchesCurrent(retryAcct, retryLinked)) {
-                return;
-              }
-              _scanFace(target, retryLinked);
-            });
+            _scheduleFaceRetry(lowGap, target, scanEmail, _runId);
             break;
           }
           _autoFaceDeadline = null;
@@ -1843,6 +2327,20 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
         _faceMismatchLiveness = res.livenessFailed;
         setState(() => phase = StudentPhase.needsReview);
       case FaceMatch.inconclusive:
+        // Dim-aware stall (see the driver hint getters): the notices name
+        // the light and the next sheet captures flash-assisted when the
+        // stall read dim — either nothing scored with a dim reason, or a
+        // winning still refused by the acceptance floor. Assigned (not
+        // OR-ed) so a bright stall clears a stale dark flag. Gates
+        // untouched — this only changes copy + capture illumination.
+        final driver = ref.read(studentDriverProvider);
+        final dimBright = driver.lastLivenessBrightness;
+        final dimHint = driver.lastLivenessUnreadableReason ==
+                LivenessUnreadableReason.dim ||
+            (dimBright != null &&
+                dimBright.isFinite &&
+                dimBright < kLivenessAcceptBrightness);
+        _dimAssist = dimHint;
         // No readable verdict (attempt kept). The open sheet already
         // retried in place until its window spent ([_modalExhausted]) —
         // park on the manual Scan button then. Legacy capturers (no
@@ -1853,12 +2351,12 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
           BleLog.log(ProxLogTags.face,
               'face inconclusive — window spent in place, manual Scan');
           if (!mounted) return;
-          setState(() => faceNotice =
-              'Could not read that scan — adjust light and tap Scan to try again.');
+          setState(() => faceNotice = FaceCheckView.inconclusiveNotice(
+              dim: dimHint, retrying: false));
           return;
         }
         // No readable verdict (attempt kept): keep re-scanning hands-free
-        // inside a 7s window (~1s apart) with a steady prompt, then fall
+        // inside a 7s window (~0.6s apart) with a steady prompt, then fall
         // back to the manual Scan button. Cancel/back exits via the
         // teardown guards below; an account switch mid-gap never scans as
         // the stale identity.
@@ -1876,24 +2374,14 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
             'face inconclusive — auto-retry ($_autoFaceTries)');
         if (gap != null) {
           if (!mounted) return;
-          setState(() => faceNotice =
-              'Scan unclear — hold still, retrying automatically…');
-          Future.delayed(gap, () {
-            if (!mounted || phase != StudentPhase.faceCheck) return;
-            final retryLinked = _readLinked();
-            final retryAcct = _readAccount();
-            if (retryLinked == null ||
-                retryLinked.gmail.trim().toLowerCase() != scanEmail ||
-                !_identityMatchesCurrent(retryAcct, retryLinked)) {
-              return;
-            }
-            _scanFace(target, retryLinked);
-          });
+          setState(() => faceNotice = FaceCheckView.inconclusiveNotice(
+              dim: dimHint, retrying: true));
+          _scheduleFaceRetry(gap, target, scanEmail, _runId);
         } else {
           _autoFaceDeadline = null;
           if (!mounted) return;
-          setState(() => faceNotice =
-              'Could not read that scan — adjust light and tap Scan to try again.');
+          setState(() => faceNotice = FaceCheckView.inconclusiveNotice(
+              dim: dimHint, retrying: false));
         }
       case FaceMatch.staleTemplate:
         // FaceId predates the plugin pipeline: matching against it would
@@ -2119,8 +2607,15 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
     _setWake(false);
     if (receipt.result == StudentResult.marked ||
         receipt.result == StudentResult.late) {
-      // Per-round trail for the waiting-room card (R1, R2, … this join).
-      _roundMarks.add('R${_roundMarks.length + 1} · ${receipt.detail}');
+      // Per-round trail for the waiting-room card: labeled with the ACTUAL
+      // in-visit round at mark time (gated probe), never the count of marks
+      // so far — a missed R1 used to mislabel the R2 mark as R1.
+      final trailHost = '${target.host}:${target.port}';
+      _roundMarks.add(roundTrailLabel(
+        roundNo: _roundNoByHost[trailHost] ?? 0,
+        fallbackCount: _roundMarks.length + 1,
+        detail: receipt.detail,
+      ));
     }
     BleLog.log(ProxLogTags.state,
         'verdict ${receipt.result.name} (${receipt.detail})');
@@ -2176,6 +2671,17 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
       if (receipt.display.trim().isNotEmpty) {
         _markedDisplayByHost['${target.host}:${target.port}'] =
             receipt.display.trim();
+      }
+      // Round-key twin of the display record above (mark-page card
+      // rule): listings learned from BLE hints carry no display code, so
+      // the code alone cannot hold the re-tap there. The `class:round`
+      // pair is stable within the visit and distinct across visits.
+      final markedHost = '${target.host}:${target.port}';
+      final markedClass = _windowNoByHost[markedHost] ?? 0;
+      final markedRound = _roundNoByHost[markedHost] ?? 0;
+      if (markedClass > 0 && markedRound > 0) {
+        (_markedClassNoByHost[markedHost] ??= <String>{})
+            .add('$markedClass:$markedRound');
       }
       // Stay for the next round: once THIS round ends, rejoin the waiting
       // room (fast-paths straight back to face if the next window is
@@ -2352,6 +2858,8 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
     _dropInnerBackEntry();
     _runId++;
     _stopRoomTimers();
+    _autoFaceTimer?.cancel();
+    _autoFaceTimer = null;
     _rewaitTimer?.cancel();
     _rewaitTimer = null;
     _setWake(false);
@@ -2409,8 +2917,32 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
       profPhotoByHost: Map.of(_gatedPhotoByHost),
       profVerifyByHost: Map.of(_profVerifyByHost),
       windowNoByHost: Map.of(_windowNoByHost),
+      roundNoByHost: Map.of(_roundNoByHost),
+      markedDisplayByHost: Map.of(_markedDisplayByHost),
+      markedRoundsByHost: {
+        for (final e in _markedClassNoByHost.entries) e.key: Set.of(e.value),
+      },
       onTapLive: (c) {
         BleLog.log(ProxLogTags.nav, 'live tile ${c.last.classLabel} tapped');
+        final hp = '${c.last.host}:${c.last.port}';
+        // Same-round re-tap guard (mark-page card rule): this round is
+        // already marked on this host — hold on browsing with the reason
+        // instead of re-facing the same window. Display codes decide when
+        // known (a retaken round re-arms); the recorded round number holds
+        // hint-only listings that carry no code. Next rounds and idle tiles
+        // fall through to the normal join below.
+        if (tileMarkedForRound(
+          markedDisplay: _markedDisplayByHost[hp],
+          markedRounds: _markedClassNoByHost[hp],
+          display: c.last.display,
+          classNo: _windowNoByHost[hp] ?? 0,
+          roundNo: _roundNoByHost[hp] ?? 0,
+        )) {
+          BleLog.log(ProxLogTags.face,
+              'already marked ${c.last.display} here — tap held (no same-round re-mark)');
+          _showMarkedHold();
+          return;
+        }
         final target = ClassBeacon(
           classLabel: c.last.classLabel,
           host: c.last.host,
@@ -2419,7 +2951,6 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
           displayCode: c.last.display,
           org: c.last.org,
         );
-        final hp = '${c.last.host}:${c.last.port}';
         setState(() {
           _fieldInitial = hp;
           _typedHostPort = hp;
@@ -2531,7 +3062,12 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
               onScan: () {
                 final t = _waitingTarget ?? target;
                 final l = linked;
-                if (t != null && l != null) _scanFace(t, l);
+                // Explicit tap = new session: fresh budget first, or a
+                // spent window keeps every later tap single-shot (stuck).
+                if (t != null && l != null) {
+                  setState(_resetFaceRetryBudget);
+                  _scanFace(t, l);
+                }
               },
               // Failed check never dead-ends: manual request is one tap
               // away (button appears only with a failure notice).
@@ -2567,7 +3103,12 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
               onRetryFace: () {
                 final t = _waitingTarget ?? target;
                 final l = linked;
-                setState(() => phase = StudentPhase.faceCheck);
+                // Needs-review retry = new session: fresh budget, or the
+                // second check inherits the spent window (stuck).
+                setState(() {
+                  phase = StudentPhase.faceCheck;
+                  _resetFaceRetryBudget();
+                });
                 if (t != null && l != null) {
                   _scheduleAutoScan(t, l);
                 }

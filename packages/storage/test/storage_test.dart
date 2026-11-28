@@ -211,6 +211,25 @@ void main() {
       final m = rec.toJson()..remove('faceFlags');
       expect(ClassRecord.fromJson(m).faceFlags, isEmpty);
     });
+
+    test('contentFingerprint moves on in-place flips, still on repeats',
+        () {
+      // The live-update contract: unverified→verified clears faceFlag
+      // with NO count move — the fingerprint must still differ, or the
+      // prof tick has nothing to rebuild on.
+      final t = TallyStore();
+      t.mark('a@x.in', 'A', 1, faceFlag: true);
+      final flagged = t.contentFingerprint;
+      expect(t.confirmedCount, 1);
+      t.clearFaceFlag('a@x.in');
+      expect(t.confirmedCount, 1); // counts blind to the flip
+      expect(t.contentFingerprint, isNot(flagged));
+      final settled = t.contentFingerprint;
+      t.clearFaceFlag('a@x.in'); // repeat: no phantom change
+      expect(t.contentFingerprint, settled);
+      t.mark('b@x.in', 'B', 1); // new mark: moves too
+      expect(t.contentFingerprint, isNot(settled));
+    });
   });
 
   group('csvCell quoting + formula-injection guard', () {
@@ -242,12 +261,25 @@ void main() {
         names: {'a@x.in': '=EVIL(), Jr', 'b@x.in': 'B'},
         rolls: {'a@x.in': '1', 'b@x.in': '2'},
         windows: [
-          {'a@x.in': true, 'b@x.in': false}
+          {'a@x.in': true, 'b@x.in': true}
         ],
       );
       expect(csv, contains('"\'=EVIL(), Jr"'));
-      expect(csv, contains('B,2,b@x.in,Absent'));
+      expect(csv, contains('B,2,b@x.in,Present'));
       expect(csv, contains(',Present'));
+    });
+
+    test('buildSimpleCsv excludes waiting-only joins (no true anywhere)',
+        () {
+      final csv = buildSimpleCsv(
+        names: {'a@x.in': 'A', 'w@x.in': 'W'},
+        rolls: {'a@x.in': '1', 'w@x.in': '2'},
+        windows: [
+          {'a@x.in': true, 'w@x.in': false}
+        ],
+      );
+      expect(csv, contains('a@x.in'));
+      expect(csv, isNot(contains('w@x.in')));
     });
 
     test('buildDateRangeMatrix hardens identity cells', () {

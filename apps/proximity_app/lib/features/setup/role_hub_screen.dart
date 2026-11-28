@@ -73,8 +73,21 @@ class _RoleHubScreenState extends ConsumerState<RoleHubScreen> {
     try {
       await fn();
     } catch (e) {
+      // Unmissable failure: the inline footer note sits below the fold on
+      // small screens, where a gate/floor/timeout refusal reads as "the
+      // button does nothing". Mirror it in a SnackBar (best-effort: no
+      // Scaffold ancestor in some harnesses) while keeping the inline copy.
+      final msg = '$e'.replaceFirst('StateError: ', '');
       if (mounted) {
-        setState(() => _status = '$e'.replaceFirst('StateError: ', ''));
+        setState(() => _status = msg);
+        try {
+          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+            SnackBar(
+              content: Text(msg),
+              duration: const Duration(seconds: 5),
+            ),
+          );
+        } catch (_) {}
       }
       BleLog.log('STATE', 'entry hub action failed: $e');
     } finally {
@@ -120,13 +133,30 @@ class _RoleHubScreenState extends ConsumerState<RoleHubScreen> {
             ref, () => mounted, widget.account, role, which);
         _refreshRoles();
         // In-flow student continue still needs enrollment (the flow only
-        // opens unenrolled): step to device. Professor continues flip the
-        // app home — the flow yields via its mode listener (shell path
+        // opens unenrolled): step to device — UNLESS this device already
+        // holds the enrollment (re-sign-in returner: gate said sameDevice,
+        // linked relinked). Then stepping to device/details strands an
+        // enrolled user in enrollment screens; complete the flow instead
+        // so they land directly on the main app. Professor continues flip
+        // the app home — the flow yields via its mode listener (shell path
         // pops to the revealed shell; fresh-install home already
         // switched), so no step here.
         if (mounted && which == 'student' && scope != null) {
+          var enrolledHere = false;
           try {
-            await scope.next();
+            final linked = ref.read(linkedIdentityProvider);
+            enrolledHere = linked != null &&
+                linked.gmail.trim().toLowerCase() ==
+                    widget.account.email.trim().toLowerCase();
+          } catch (_) {}
+          BleLog.log('NAV',
+              'entry hub student continue enrolledHere=$enrolledHere → ${enrolledHere ? 'complete (to app)' : 'next (to device)'}');
+          try {
+            if (enrolledHere) {
+              await scope.complete();
+            } else {
+              await scope.next();
+            }
           } catch (_) {}
         }
       });

@@ -23,12 +23,14 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:proximity_app/core/auth.dart';
 import 'package:proximity_app/core/device_store.dart';
 import 'package:proximity_app/core/enrollment.dart';
+import 'package:proximity_app/core/security/user_presence.dart';
 import 'package:proximity_app/core/security/integrity.dart';
 import 'package:proximity_app/design/app_theme.dart';
 import 'package:proximity_app/features/setup/enroll_capture.dart';
 import 'package:proximity_app/features/setup/enroll_flow.dart';
 import 'package:proximity_app/features/setup/enroll_result.dart';
 import 'package:proximity_app/features/setup/enroll_widgets.dart';
+import 'package:proximity_app/features/setup/flash_assist.dart';
 import 'package:proximity_app/features/face_identity/device_key.dart';
 import 'package:proximity_app/features/face_identity/face_verifier.dart';
 import 'package:proximity_app/features/face_identity/liveness_gate.dart';
@@ -74,6 +76,7 @@ Future<EnrollmentController> _keyReady(
     store: store ?? InMemoryDeviceStore(),
     verifier: verifier ?? FakeFaceVerifier(),
     deviceKey: FakeDeviceKey(),
+    presenceGate: FakePresenceGate(),
     // enrollFace measures liveness: scripted pass unless a test passes its
     // own gate (liveness itself is pinned in enroll_liveness_gate_test).
     livenessGate: livenessGate ?? FakeLivenessGate(),
@@ -97,6 +100,11 @@ Widget _captureHarness(
         enrollSessionCameraProvider
             .overrideWithValue(camera ?? FakeEnrollSessionCamera()),
         poseGateProvider.overrideWithValue(gate ?? FakePoseGate()),
+        // Brightness seam: the real channel's timeout timers never settle
+        // under FakeAsync (see HardwareDeviceIds + enroll_readout_test),
+        // so session tests always drive the fake.
+        enrollScreenBrightnessProvider
+            .overrideWithValue(FakeScreenBrightnessControl()),
         // Session vitality pre-check: scripted pass by default (the
         // terminal enrollFace gate pins scoring itself); pass a low-score
         // gate to prove non-live stills are discarded in-loop.
@@ -293,6 +301,54 @@ void main() {
     });
   });
 
+  group('guided walk order + wheel bands (pure, no native calls)', () {
+    test('walk order is bottom, centre, top, left, right', () {
+      expect(EnrollCaptureOrder.order,
+          ['down', 'centre', 'up', 'left', 'right']);
+      expect(EnrollCaptureOrder.order.toSet(), faceEnrollSlots.toSet());
+    });
+
+    test('bands match the pose windows per axis', () {
+      // Centre: symmetric tight window on both axes.
+      expect(EnrollCaptureOrder.pitchBand('centre')?.min, -12.0);
+      expect(EnrollCaptureOrder.pitchBand('centre')?.max, 12.0);
+      expect(EnrollCaptureOrder.yawBand('centre')?.min, -12.0);
+      expect(EnrollCaptureOrder.yawBand('centre')?.max, 12.0);
+      // Sides: yaw-only (pitch wheel shows the marker, no band).
+      expect(EnrollCaptureOrder.yawBand('left')?.min, -35.0);
+      expect(EnrollCaptureOrder.yawBand('left')?.max, -8.0);
+      expect(EnrollCaptureOrder.yawBand('right')?.min, 8.0);
+      expect(EnrollCaptureOrder.yawBand('right')?.max, 35.0);
+      expect(EnrollCaptureOrder.pitchBand('left'), isNull);
+      expect(EnrollCaptureOrder.pitchBand('right'), isNull);
+      // Tilts: pitch-only.
+      expect(EnrollCaptureOrder.pitchBand('up')?.min, 8.0);
+      expect(EnrollCaptureOrder.pitchBand('up')?.max, 30.0);
+      expect(EnrollCaptureOrder.pitchBand('down')?.min, -30.0);
+      expect(EnrollCaptureOrder.pitchBand('down')?.max, -8.0);
+      expect(EnrollCaptureOrder.yawBand('up'), isNull);
+      expect(EnrollCaptureOrder.yawBand('down'), isNull);
+      expect(EnrollCaptureOrder.pitchBand('nope'), isNull);
+    });
+
+    test('wheel fraction maps and clamps; in-band is exact', () {
+      expect(CaptureOverlay.wheelFraction(null, 35), isNull);
+      expect(CaptureOverlay.wheelFraction(double.nan, 35), isNull);
+      expect(CaptureOverlay.wheelFraction(0, 35), 0.5);
+      expect(CaptureOverlay.wheelFraction(-35, 35), 0.0);
+      expect(CaptureOverlay.wheelFraction(35, 35), 1.0);
+      expect(CaptureOverlay.wheelFraction(-99, 35), 0.0);
+      expect(CaptureOverlay.wheelFraction(99, 35), 1.0);
+      final down = EnrollCaptureOrder.pitchBand('down')!;
+      expect(CaptureOverlay.wheelInBand(-15, down), isTrue);
+      expect(CaptureOverlay.wheelInBand(-8, down), isTrue);
+      expect(CaptureOverlay.wheelInBand(-30, down), isTrue);
+      expect(CaptureOverlay.wheelInBand(0, down), isFalse);
+      expect(CaptureOverlay.wheelInBand(null, down), isFalse);
+      expect(CaptureOverlay.wheelInBand(-15, null), isFalse);
+    });
+  });
+
   group('preview parity with the 5186c65 original', () {
     // BREAKUP 2026-09-10 (see INTEGRATION_LOG.md `## Enroll capture
     // breakup`, hardened in `## Capture preview fidelity`): the monolith
@@ -370,8 +426,18 @@ void main() {
       ]);
       expect(screenLib().contains('previewMessage'), isTrue);
       expect(screenLib().contains('EnrollCaptureBlocked'), isTrue);
-      // The composer wires the frozen prompt into the preview section.
-      expect(screenLib().contains('statusLine: enrollCapturePrompt'), isTrue);
+      // The composer wires the per-target guided prompt into the preview,
+      // overridden by the move-to-light line on a dark stall and the
+      // stall nudge after wasted/faceless beats (all warn-only). Flash
+      // assist rides the same stall state (graded ring level + brightness
+      // shell).
+      expect(screenLib().contains('enrollTargetPrompt(targetSlot)'), isTrue);
+      expect(screenLib().contains('Too dark — move to brighter light'),
+          isTrue);
+      expect(screenLib().contains('No good capture yet'), isTrue);
+      expect(screenLib().contains('FlashAssistSync'), isTrue);
+      expect(screenLib().contains('flashAssist'), isTrue);
+      expect(screenLib().contains('flashLevel'), isTrue);
     });
 
     test('exactly the documented breakup deltas, nothing else', () {
@@ -403,24 +469,27 @@ void main() {
       // oval + dots are gone.
       expect(combined.contains('CaptureOverlay('), isTrue);
       expect(combined.contains('faceEnrollSlots.length'), isTrue);
-      expect(combined.contains('statusLine: enrollCapturePrompt'), isTrue);
+      expect(combined.contains('enrollTargetPrompt(targetSlot)'), isTrue);
       expect(combined.contains('FaceOval('), isFalse);
       expect(combined.contains('FaceCaptureOvalOverlay('), isFalse);
       expect(combined.contains('EnrollAngleDots('), isFalse);
-      // (d) bare-surface squish fix: BARE CameraPreview (zero treatment,
-      // direct child of a loose, centered Stack) with the DISPLAYED
-      // (orientation-adjusted) ratio plumbed to the overlay; NO fit
-      // transform and NO outer ratio box anywhere (cover cropped the face
-      // area, stretch elongated it, the outer AspectRatio double-boxed
-      // against the plugin internals — all three retired). Code-only:
-      // doc comments keep naming the retired chains for provenance.
+      // (d) full-bleed cover: the sensor frame COVERS the loose Stack via
+      // explicit cover math (OverflowBox centering inside a ClipRect —
+      // uniform scale, zero transforms, no color treatment), so no
+      // letterbox bars exist to diverge. NO fit transform and NO outer
+      // ratio box anywhere (FittedBox, fill, contain, width/height
+      // stretches retired). Code-only: doc comments keep naming the
+      // retired chains for provenance.
       expect(code.contains('AspectRatio('), isFalse);
       expect(code.contains('LetterboxedPreview'), isFalse);
       expect(code.contains('StackFit.expand'), isFalse);
       expect(code.contains('CameraPreview('), isTrue);
       expect(code.contains('StackFit.loose'), isTrue);
       expect(code.contains('displayedPreviewAspect'), isTrue);
+      expect(code.contains('OverflowBox('), isTrue);
+      expect(code.contains('ClipRect('), isTrue);
       expect(code.contains('FittedBox('), isFalse);
+      expect(code.contains('Transform('), isFalse);
       expect(code.contains('BoxFit.cover'), isFalse);
       expect(code.contains('BoxFit.fill'), isFalse);
       expect(code.contains('BoxFit.contain'), isFalse);
@@ -441,10 +510,16 @@ void main() {
     });
   });
 
-  group('guided copy + dots (static contracts)', () {
-    test('exactly one prompt, pinned verbatim', () {
+  group('guided copy (per-target contracts)', () {
+    test('one prompt per walk slot, pinned verbatim', () {
       expect(enrollCapturePrompt,
           'Rotate your face slowly, following the glow.');
+      expect(enrollTargetPrompt('down'), 'Tilt down into the glowing blue band');
+      expect(enrollTargetPrompt('centre'), 'Look straight at the lens');
+      expect(enrollTargetPrompt('up'), 'Tilt up into the glowing blue band');
+      expect(enrollTargetPrompt('left'), 'Turn left into the glowing blue band');
+      expect(enrollTargetPrompt('right'), 'Turn right into the glowing blue band');
+      expect(enrollTargetPrompt('nope'), enrollCapturePrompt);
       expect(faceEnrollSlots, ['centre', 'left', 'right', 'up', 'down']);
     });
 
@@ -486,15 +561,11 @@ void main() {
   });
 
   group('EnrollCaptureScreen continuous session', () {
-    testWidgets('mount restores the stored key (rescan after restart)',
-        (t) async {
-      // Rescan regression: key generated earlier (stored on device), then
-      // a fresh controller (restart) with an empty draft. Mounting the
-      // capture screen must reconcile (refreshFromAuth) so Save does not
-      // fail-closed with "Generate the device key first".
+    /// Stored-key fixture: enrollment sealed on device (security §2 —
+    /// DKey envelope, never a raw seed) with a FRESH controller holding
+    /// an empty draft (restart / Accounts Re-scan entry shape).
+    Future<EnrollmentController> storedKeyController() async {
       final store = InMemoryDeviceStore();
-      // Sealed-only fixture (security §2): the stored key is a DKey-sealed
-      // envelope, never a raw seed.
       final sealedFixture = hexEncode(await FakeDeviceKey()
           .seal(Uint8List.fromList(hexDecode('ab' * 32))));
       await store.writeEnrollment(StoredEnrollment(
@@ -518,8 +589,22 @@ void main() {
         store: store,
         verifier: FakeFaceVerifier(),
         deviceKey: FakeDeviceKey(),
+        presenceGate: FakePresenceGate(),
+        // enrollFace measures liveness on the fake stills: scripted pass
+        // (liveness itself is pinned in enroll_liveness_gate_test).
+        livenessGate: FakeLivenessGate(),
       );
       expect(ctl.state.pkHex, isEmpty);
+      return ctl;
+    }
+
+    testWidgets('mount restores the stored key (rescan after restart)',
+        (t) async {
+      // Rescan regression: key generated earlier (stored on device), then
+      // a fresh controller (restart) with an empty draft. Mounting the
+      // capture screen must reconcile (refreshFromAuth) so Save does not
+      // fail-closed with "Generate the device key first".
+      final ctl = await storedKeyController();
       await t.pumpWidget(_captureHarness(ctl: ctl));
       await _openSession(t);
       await t.pumpAndSettle();
@@ -528,6 +613,27 @@ void main() {
       // Drain: cancel the live loop (pops back to the launcher).
       await t.tap(find.widgetWithText(TextButton, 'Cancel'));
       await _drain(t);
+      expect(t.takeException(), isNull);
+    });
+
+    testWidgets('rescan entry scans without a key gate (stored key wins)',
+        (t) async {
+      // Accounts Re-scan shape: enrollment exists, controller draft is
+      // empty, restartFace() ran (key kept). The session must restore
+      // BEFORE the camera key gate — never strand on "Generate the device
+      // key on the previous screen first".
+      final ctl = await storedKeyController();
+      final camera = FakeEnrollSessionCamera();
+      await ctl.restartFace();
+      await t.pumpWidget(
+          _captureHarness(ctl: ctl, camera: camera));
+      await _openSession(t);
+      expect(find.textContaining('Generate the device key'), findsNothing);
+      // The walk completes on its own against the cycling default gate.
+      await _pumpUntil(t, find.text('Save enrollment'));
+      await t.pumpAndSettle();
+      expect(camera.openCount, 1);
+      expect(find.text('Save enrollment'), findsWidgets);
       expect(t.takeException(), isNull);
     });
 
@@ -553,13 +659,11 @@ void main() {
           find.byWidgetPredicate(
               (w) => w is Visibility && !w.visible && w.maintainSize),
           findsWidgets);
-      // Exactly one instructional text during capture (overlay-owned)…
-      expect(find.text(enrollCapturePrompt), findsOneWidget);
-      // …and no per-angle titles, hints, or status narration anywhere.
+      // Exactly one instructional text during capture (overlay-owned,
+      // guided to the current walk target)…
+      expect(find.text(enrollTargetPrompt('down')), findsOneWidget);
+      // …and no checker narration or status jargon anywhere.
       for (final banned in [
-        'Look straight',
-        'Turn slightly',
-        'Tilt slightly',
         'Hold still',
         'Checking',
         'Verifying',
@@ -658,13 +762,13 @@ void main() {
             reason: 'constraining wrapper in preview path: $ban');
       }
 
-      // Prompt path: the single prompt rides inside the overlay's own
-      // Stack (below the oval) — exactly one instance, never in the
+      // Prompt path: the guided prompt rides inside the overlay's own
+      // Stack (above the oval) — exactly one instance, never in the
       // bottom bar mid-flow.
-      expect(find.text(enrollCapturePrompt), findsOneWidget);
+      expect(find.text(enrollTargetPrompt('down')), findsOneWidget);
       expect(
           find.ancestor(
-              of: find.text(enrollCapturePrompt),
+              of: find.text(enrollTargetPrompt('down')),
               matching: find.byType(CaptureOverlay)),
           findsOneWidget);
       expect(t.takeException(), isNull);
@@ -675,10 +779,19 @@ void main() {
       expect(t.takeException(), isNull);
     });
 
-    testWidgets('no taps: buckets fill in gate order, one camera open',
+    testWidgets('no taps: buckets fill in walk order, one camera open',
         (t) async {
       final camera = FakeEnrollSessionCamera();
-      final gate = FakePoseGate();
+      // Guided walk order (bottom → centre → top → left → right): script
+      // the gate to serve exactly the asked angle per beat, so each of
+      // the 5 reads fills one bucket with zero wasted stills.
+      final gate = FakePoseGate(readings: const [
+        PoseReading(yaw: 0, pitch: -15, roll: 0), // down
+        PoseReading(yaw: 0, pitch: 0, roll: 0), // centre
+        PoseReading(yaw: 0, pitch: 15, roll: 0), // up
+        PoseReading(yaw: -20, pitch: 0, roll: 0), // left
+        PoseReading(yaw: 20, pitch: 0, roll: 0), // right
+      ]);
       final ctl = await _keyReady();
       await t.pumpWidget(
           _captureHarness(ctl: ctl, camera: camera, gate: gate));
@@ -689,7 +802,7 @@ void main() {
       await t.pumpAndSettle();
       expect(camera.openCount, 1);
       expect(camera.closeCount, 0);
-      // One pose read per still, nothing else touched the gate.
+      // One pose read per still in walk order, nothing else touched.
       expect(gate.readCalls, hasLength(5));
       expect(t.takeException(), isNull);
     });
@@ -837,12 +950,11 @@ void main() {
       expect(t.takeException(), isNull);
     });
 
-    testWidgets('alternating classifications keep one static prompt',
+    testWidgets('alternating classifications keep one guided prompt',
         (t) async {
-      // Stills arrive left/right while centre is missing: buckets fill
-      // opportunistically, but the single prompt never changes and no
-      // other instructional text ever appears — per-frame output steers
-      // nothing user-facing.
+      // Stills arrive left/right while the walk asks bottom first: the
+      // off-target stills are quiet retries — the prompt names the
+      // current target only, and no checker narration ever appears.
       const left = PoseReading(yaw: -20, pitch: 0, roll: 0);
       const right = PoseReading(yaw: 20, pitch: 0, roll: 0);
       final gate = FakePoseGate(readings: [left, right]);
@@ -852,19 +964,20 @@ void main() {
       await t.pumpWidget(_captureHarness(
           ctl: ctl, gate: gate, camera: camera));
       await _openSession(t);
-      // Two buckets filled by "wrong"-order stills — prompt unchanged,
-      // gallery untouched until the terminal write. Fixed pump past the
-      // first beats (progress now rides the large oval arc, which carries
-      // no semantics label — any partial state proves the mid-flow point).
+      // Off-target stills fill nothing — prompt still names the bottom
+      // target, gallery untouched until the terminal write. Fixed pump
+      // past the first beats (any partial state proves the mid-flow
+      // point).
       await t.pump(const Duration(milliseconds: 1500));
-      expect(find.text(enrollCapturePrompt), findsOneWidget);
-      expect(find.textContaining('Turn'), findsNothing);
-      expect(find.textContaining('Look straight'), findsNothing);
+      expect(find.text(enrollTargetPrompt('down')), findsOneWidget);
+      expect(find.textContaining('Checking'), findsNothing);
+      expect(find.textContaining('Analyzing'), findsNothing);
       expect(verifier.calls.where((c) => c.startsWith('enroll:')), isEmpty);
-      // The session still completes (centre fills from the cycle next).
+      // The session still completes once the walk's angles arrive (the
+      // default gate cycles the canonical views after the script).
       await _pumpUntil(t, find.text('Save enrollment'));
       await t.pumpAndSettle();
-      expect(camera.captures, 7);
+      expect(camera.captures, 15);
       expect(t.takeException(), isNull);
     });
 
@@ -879,10 +992,12 @@ void main() {
       await t.pump(const Duration(milliseconds: 800));
       expect(find.textContaining('blank'), findsNothing);
       expect(find.byType(EnrollNotice), findsNothing);
-      // One wasted still, then the session completes on its own.
+      // One wasted still, then the session completes on its own (the
+      // guided walk takes 13 reads against the cycling default gate:
+      // down needs the 5th view, then centre, up, left, right land).
       await _pumpUntil(t, find.text('Save enrollment'));
       await t.pumpAndSettle();
-      expect(camera.captures, 6);
+      expect(camera.captures, 14);
       expect(t.takeException(), isNull);
     });
 
@@ -1032,6 +1147,7 @@ void main() {
         store: InMemoryDeviceStore(),
         verifier: FakeFaceVerifier(),
         deviceKey: FakeDeviceKey(),
+        presenceGate: FakePresenceGate(),
         // enrollFace measures liveness: scripted pass (liveness itself is
         // pinned in enroll_liveness_gate_test.dart).
         livenessGate: FakeLivenessGate(),

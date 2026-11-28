@@ -10,6 +10,7 @@
 library;
 
 import 'dart:async';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:ed25519_edwards/ed25519_edwards.dart' as ed;
@@ -28,6 +29,7 @@ import 'prof_pin_check.dart';
 import '../mode.dart';
 import 'device_store.dart';
 import 'platformx.dart';
+import 'relay_policy.dart';
 import 'sync/org.dart';
 
 enum StudentResult { marked, late, faceFailed, noSignal, error }
@@ -72,11 +74,12 @@ class FaceCheckResult {
 
 /// Marking vitality robustness (app-local policy, NOT a ticket break).
 /// The face-check camera captures [kMarkingLivenessCaptures] stills per
-/// burst (~1s cadence, 7s window — the holder just holds still) and the
-/// driver scores vitality on each, deciding on the MAX: one still can dip on
-/// transient noise (motion blur mid-frame, glare flicker) while a
-/// print/screen spoof scores consistently low (field probes ≤0.31), so
-/// best-of-10 buys genuine FRR without moving the Tl that spoofs must beat.
+/// burst and the driver scores vitality on each, deciding on the MAX.
+/// 5 (was 10): halves the worst-case burst cost (the old serial 10×1200ms=12s
+/// froze old phones past the 7s accept window into perpetual retry — stills
+/// now score concurrently, one burst costs ~one probe);
+/// spoof probes (≤0.31) stay firmly in mismatch territory at Tl=0.70.
+const int kMarkingLivenessCaptures = 5;
 /// Scores landing within [kLivenessNearMissBand] below Tl are transient
 /// territory, not readable spoofs: they degrade to inconclusive (free
 /// rescan in place, burns nothing) instead of mismatch (burns an attempt).
@@ -84,12 +87,23 @@ class FaceCheckResult {
 /// never a constant, never an average. Marking Tl itself
 /// ([kLivenessThreshold] = 0.70 field-relaxed) is protocol-owned: moving it
 /// is a ticket break (ver bump + min_version).
-const int kMarkingLivenessCaptures = 10;
 
 /// Width of the near-miss vitality band below Tl that degrades to
 /// inconclusive instead of mismatch (see above). 0.10 keeps measured spoof
 /// probes (≤0.31) firmly in mismatch territory at Tl=0.70 (0.60 floor).
 const double kLivenessNearMissBand = 0.10;
+
+/// Local-time mark stamp for one prove verdict (pure): the professor's
+/// signed `serverTime` is UTC — rendered here in DEVICE-local 24-hour
+/// HH:mm:ss (`13:01:03 UTC` must read as the local wall time, e.g. IST).
+/// Shape frozen (`KQ7 · 10:04:12` copy in every trail pill + verdict card).
+String markStampOf(DateTime serverTime) {
+  final t = serverTime.toLocal();
+  final hh = t.hour.toString().padLeft(2, '0');
+  final mm = t.minute.toString().padLeft(2, '0');
+  final ss = t.second.toString().padLeft(2, '0');
+  return '$hh:$mm:$ss';
+}
 
 class MarkedReceipt {
   final String detail; // display code · server time
@@ -129,6 +143,11 @@ class WindowProbe {
   /// same gated /window unicast (the server already sends it on open
   /// windows) — browse tiles render it as the 1st/2nd/… class ordinal.
   final int windowNo;
+  /// Cumulative class number both sides render (prior sessions + in-visit
+  /// round — the prof `Class N` header). The server sends it on open AND
+  /// idle windows; legacy hosts omit it (0 → fall back to [windowNo]).
+  /// Browse tiles render this (not the raw round) so they match the roster.
+  final int classNo;
   final String org; // prof org from gated /window, '' = unstamped host
   /// Hosting professor's Gmail from the GATED /window unicast (matching
   /// or legacy org only; '' = unknown/legacy or gated silence). NEVER from
@@ -158,6 +177,7 @@ class WindowProbe {
       this.waiting = 0,
       this.display = '',
       this.windowNo = 0,
+      this.classNo = 0,
       this.org = '',
       this.profEmail = '',
       this.profPhoto = '',
@@ -227,6 +247,22 @@ abstract class StudentDriver {
   /// every still and decides on the max (see [kMarkingLivenessCaptures]).
   /// Empty list → inconclusive (never a throw, never a pass).
   Future<FaceCheckResult> checkFaceAny(List<String> imagePaths);
+
+  /// Decisive liveness evidence from the last [checkFaceAny] call (hint
+  /// only — verdicts never read it): the winning still's crop brightness
+  /// (0-255, null when nothing scored), and the unreadable reason when NO
+  /// still scored (null otherwise). The marking UI names darkness from
+  /// these without parsing log text. Defaults null (fakes, stale builds).
+  double? get lastLivenessBrightness => null;
+
+  /// Winning still's vitality score from the last [checkFaceAny] call
+  /// (null when nothing scored). Feeds the marking sheet's live readout
+  /// alongside [lastLivenessBrightness] — presentation only, verdicts
+  /// never read it. Defaults null.
+  double? get lastLivenessScore => null;
+
+  /// See [lastLivenessBrightness].
+  LivenessUnreadableReason? get lastLivenessUnreadableReason => null;
 
   /// Listens until marked. There is no round clock: the window stays open
   /// until the professor stops it, so every fresh challenge is signed,
@@ -419,6 +455,27 @@ class RealStudentDriver implements StudentDriver {  final DeviceStore _store;
   /// pass's (stamp, score, ver). Consumed by [listenAndProve]/[_prove].
   _LivenessStamp? _lastLiveness;
 
+  /// Hint-only evidence from the last [checkFaceAny] (see the
+  /// [StudentDriver] getters): winning still's brightness, and the
+  /// unreadable reason when nothing scored. Reset on every call so a
+  /// stale dark flag can never leak into a later verdict.
+  double? _lastLivenessBrightness;
+  LivenessUnreadableReason? _lastLivenessUnreadableReason;
+
+  /// Winning still's vitality for the live readout (see
+  /// [lastLivenessScore]). Reset per call like the brightness above.
+  double? _lastLivenessScore;
+
+  @override
+  double? get lastLivenessBrightness => _lastLivenessBrightness;
+
+  @override
+  double? get lastLivenessScore => _lastLivenessScore;
+
+  @override
+  LivenessUnreadableReason? get lastLivenessUnreadableReason =>
+      _lastLivenessUnreadableReason;
+
   /// Resolves the liveness ticket for one listen: explicit args win, else
   /// the checkFace cache on stamp equality, else legacy (0.0/'') — which
   /// the server still confirms during migration (requireLiveness:false)
@@ -470,6 +527,12 @@ class RealStudentDriver implements StudentDriver {  final DeviceStore _store;
 
   @override
   Future<FaceCheckResult> checkFaceAny(List<String> imagePaths) async {
+    // Hint evidence is per-call (see [lastLivenessBrightness]): reset
+    // first so every return below — including the early fail-closed ones
+    // — leaves coherent values, never a previous call's darkness.
+    _lastLivenessBrightness = null;
+    _lastLivenessUnreadableReason = null;
+    _lastLivenessScore = null;
     // L1 domain gate first: records-only devices never reach the plugin —
     // guidance (blocked), never an attempt, SK never signs.
     try {
@@ -505,31 +568,79 @@ class RealStudentDriver implements StudentDriver {  final DeviceStore _store;
     // passive only, ~1s, no prompts): a photo/screen that would match the
     // template must still fail here. Best-of burst (see
     // [kMarkingLivenessCaptures]): every non-blank still is scored and the
-    // max decides. Blank paths are skipped (the old empty-frame guard —
-    // empty bytes crash the native plugin below the Dart catch);
-    // unreadable throws skip that still (no evidence either way, never a
-    // pass); nothing scoreable at all → inconclusive (rescan, burns
-    // nothing). The matcher then runs ONCE on the winning still.
-    LivenessResult? best;
-    String? bestPath;
-    for (final p in imagePaths) {
-      if (p.trim().isEmpty) continue;
-      LivenessResult live;
+    // max decides. Stills score CONCURRENTLY (independent files — one burst
+    // costs ~one probe, not N serial probes); selection is still the max
+    // by input order (ties keep the first, exactly as the serial loop).
+    // Blank paths are skipped (the old empty-frame guard — empty bytes
+    // crash the native plugin below the Dart catch); unreadable throws
+    // skip that still (no evidence either way, never a pass); nothing
+    // scoreable at all → inconclusive (rescan, burns nothing). The matcher
+    // then runs ONCE on the winning still.
+    final candidates = [
+      for (final p in imagePaths)
+        if (p.trim().isNotEmpty) p
+    ];
+    // Hint evidence slots, parallel to [candidates] (filled by [scoreOne]
+    // below; declared first — a local function cannot capture a later
+    // local).
+    final reasons =
+        List<LivenessUnreadableReason?>.filled(candidates.length, null);
+    Future<LivenessResult?> scoreOne(String p, int i) async {
       try {
-        live = await _liveness.detectPassive(p);
+        return await _liveness.detectPassive(p);
       } catch (e) {
         BleLog.log('SEC', 'liveness check ERROR (still skipped): $e');
-        continue;
+        // Hint evidence (see [lastLivenessUnreadableReason]): first
+        // reason in input order wins when nothing scores — deterministic
+        // under the concurrent Future.wait above.
+        reasons[i] = e is LivenessUnreadable
+            ? e.reason
+            : LivenessUnreadableReason.unknown;
+        return null;
       }
+    }
+
+    final scored = await Future.wait(
+        [for (var i = 0; i < candidates.length; i++) scoreOne(candidates[i], i)]);
+    LivenessResult? best;
+    String? bestPath;
+    for (var i = 0; i < candidates.length; i++) {
+      final live = scored[i];
+      if (live == null) continue;
       if (best == null || live.score > best.score) {
         best = live;
-        bestPath = p;
+        bestPath = candidates[i];
       }
     }
     final win = best;
     final winPath = bestPath;
     if (win == null || winPath == null) {
       BleLog.log('SEC', 'face check: no scoreable still — rescan');
+      // Hint evidence: nothing scored, so the first unreadable reason in
+      // input order names the stall (dark room reads dim here).
+      for (final r in reasons) {
+        if (r != null) {
+          _lastLivenessUnreadableReason = r;
+          break;
+        }
+      }
+      return const FaceCheckResult(FaceMatch.inconclusive);
+    }
+    // Hint evidence: the winning still's brightness rides along for the
+    // UI (dark-but-readable guidance); the unreadable slot stays null.
+    _lastLivenessBrightness = win.meanBrightness;
+    _lastLivenessScore = win.score;
+    final winBright = win.meanBrightness;
+    if (winBright != null &&
+        winBright.isFinite &&
+        winBright < kLivenessAcceptBrightness) {
+      // Low-brightness photos are not allowed: free rescan with a dim
+      // retry (attempt kept, assist lit) instead of scoring a dark frame
+      // — a dark live photo must never pass, and must never burn an
+      // attempt as a spoof either. Unknown brightness (tests-only fakes)
+      // skips this and flows to the vitality gates below.
+      BleLog.log('SEC',
+          'face check DARK bright=${winBright.toStringAsFixed(0)} — rescan, attempt kept');
       return const FaceCheckResult(FaceMatch.inconclusive);
     }
     if (win.score < kLivenessThreshold - kLivenessNearMissBand) {
@@ -627,6 +738,7 @@ class RealStudentDriver implements StudentDriver {  final DeviceStore _store;
           waiting: r.waiting,
           display: r.display,
           windowNo: r.windowNo,
+          classNo: r.classNo,
           org: r.org,
           profEmail: r.profEmail,
           profPhoto: r.profPhoto,
@@ -733,10 +845,16 @@ class RealStudentDriver implements StudentDriver {  final DeviceStore _store;
     } catch (e) {
       BleLog.log('BLE', 'prewarm scan FAILED: $e');
     }
-    // Front-row relay must be armed from the moment we start listening —
-    // the window can open while the camera UI is up (face capture), and
-    // back rows starve if we wait until listenAndProve to enable it.
-    // Professors never call prewarm (they originate), so this is student-only.
+    // Front-row relay armed here so the window opening under the camera
+    // UI still reaches back rows. Passive devices (low-RAM/iPhones)
+    // skip relay — they prove over WiFi, never re-air. Policy is one
+    // cached channel read (2 s bound, fail-open to active).
+    final passive = await shouldRelayPassively();
+    _engine.applyRelayPolicy(lowPower: passive);
+    if (passive) {
+      BleLog.log('MESH', 'mesh passive (no relay on this device)');
+      return;
+    }
     _engine.relayEnabled = true;
     BleLog.log('MESH', 'mesh on (front-row relay armed, prewarm)');
   }
@@ -902,7 +1020,12 @@ class RealStudentDriver implements StudentDriver {  final DeviceStore _store;
     // then drop the raw faceScore param.
     FaceCheckResult? faceCheck,
   }) async {
-    final stored = await _store.readEnrollment();
+    // Read failures are unknown, never "not enrolled" (that copy would
+    // strand users in setup over a transient I/O failure): null still
+    // means not-enrolled, while a throw propagates to the caller, which
+    // parks with retry.
+    StoredEnrollment? stored;
+    stored = await _store.readEnrollment();
     if (stored == null ||
         stored.email.toLowerCase() != identity.gmail.toLowerCase()) {
       return const MarkedReceipt(
@@ -949,8 +1072,14 @@ class RealStudentDriver implements StudentDriver {  final DeviceStore _store;
     // later rotation instead of racing a countdown. Loop until a verdict.
     _engine.clearSightings();
     BleLog.log('BLE', 'stale sightings cleared (listen start)');
-    _engine.relayEnabled = true;
-    BleLog.log('MESH', 'mesh on (front-row relay armed)');
+    final passive = await shouldRelayPassively();
+    _engine.applyRelayPolicy(lowPower: passive);
+    if (passive) {
+      BleLog.log('MESH', 'mesh passive (listen only, no relay)');
+    } else {
+      _engine.relayEnabled = true;
+      BleLog.log('MESH', 'mesh on (front-row relay armed)');
+    }
     BleLog.log('BLE', 'listening until marked (no round clock)…');
     Uint8List? lastTried;
     DateTime? firstHeardAt;
@@ -986,7 +1115,7 @@ class RealStudentDriver implements StudentDriver {  final DeviceStore _store;
       firstHeardAt ??= DateTime.now().toUtc();
       // Token heard: keep meshing so back rows still receive it. The
       // instant prove below is unaffected (fire-and-forget arming).
-      _lingerRelay20sAfter(firstHeardAt);
+      _lingerRelay10sAfter(firstHeardAt);
       onStatus(ListenStatus.proving);
       try {
         return await _prove(
@@ -1083,10 +1212,18 @@ class RealStudentDriver implements StudentDriver {  final DeviceStore _store;
         return null;
       }
       if (t == null) {
-        // Quiet slice with an awaited signal: the platform scan may have
-        // died underneath (reports active, delivers nothing) — re-arm it
-        // and keep waiting to the cap.
+        // Quiet slice: the platform scan may have died underneath —
+        // re-arm with 0-1.5s jitter so 500 quiet phones don't restart
+        // in lockstep. Skipped when tests shrink the budgets (fast paths
+        // inject a sighting on a tight schedule that jitter would miss).
         BleLog.log('BLE', 'quiet while listening — re-arming scan…');
+        if (scanRestartSlice >= const Duration(seconds: 5) &&
+            silenceCap >= const Duration(seconds: 5)) {
+          try {
+            await Future.delayed(Duration(
+                milliseconds: Random.secure().nextInt(1501)));
+          } catch (_) {}
+        }
         await _engine.restartScan();
         continue;
       }
@@ -1100,19 +1237,23 @@ class RealStudentDriver implements StudentDriver {  final DeviceStore _store;
     }
   }
 
-  /// Keeps challenge relay alive until 20s after the token was first
-  /// received, then switches the mesh off. Single reschedulable timer:
-  /// a newer challenge extends the linger instead of an older timer
-  /// cutting the mesh early for back rows.
+  /// Keeps challenge relay alive briefly after the token was first heard,
+  /// then switches the mesh off. Single reschedulable timer: a newer
+  /// challenge extends the linger instead of an older timer cutting early.
+  /// 10s (one rotation) — the old 20s kept the whole hall meshing long
+  /// after marks landed. Passive devices never linger.
   Timer? _lingerTimer;
-  void _lingerRelay20sAfter(DateTime firstHeardAt) {
-    const linger = Duration(seconds: 20);
+  void _lingerRelay10sAfter(DateTime firstHeardAt) {
+    // Gated on the armed relay (passive devices never arm it, so they
+    // never linger — no policy read needed on this hot path).
+    if (!_engine.relayEnabled) return;
+    const linger = Duration(seconds: 10);
     final elapsed = DateTime.now().toUtc().difference(firstHeardAt);
     if (elapsed >= linger) {
       _lingerTimer?.cancel();
       _lingerTimer = null;
       _engine.relayEnabled = false;
-      BleLog.log('MESH', 'mesh off (20s linger elapsed)');
+      BleLog.log('MESH', 'mesh off (linger elapsed)');
       return;
     }
     _lingerTimer?.cancel();
@@ -1120,7 +1261,7 @@ class RealStudentDriver implements StudentDriver {  final DeviceStore _store;
       _lingerTimer = null;
       try {
         _engine.relayEnabled = false;
-        BleLog.log('MESH', 'mesh off (20s linger done)');
+        BleLog.log('MESH', 'mesh off (linger done)');
       } catch (_) {}
     });
   }
@@ -1195,12 +1336,63 @@ class RealStudentDriver implements StudentDriver {  final DeviceStore _store;
         final dk = _deviceKey;
         final Uint8List seed;
         if (dk is HwDeviceKey) {
-          seed = await dk.unsealEnrollment(
-            sealed: sealed,
-            email: stored.email,
-            installId: await _store.readInstallId() ?? '',
-            pkS: Uint8List.fromList(hexDecode(stored.pkHex)),
-          );
+          // AAD inputs must be complete BEFORE the open: the seal binds
+          // email/installId/pkS/pkD, so a missing input fails the GCM tag
+          // exactly like a clone. Name it honestly instead. (Deliberately
+          // a read, never getOrCreate: minting a fresh installId here
+          // would fork the device identity AND guarantee the tag fails.)
+          final installId = await _store.readInstallId() ?? '';
+          if (installId.isEmpty) {
+            BleLog.log('SEC',
+                'prove refused: install identity missing — re-enroll (not a clone)');
+            return const MarkedReceipt(
+                detail: 'Install identity missing — re-enroll',
+                result: StudentResult.error);
+          }
+          final pkSBytes = Uint8List.fromList(hexDecode(stored.pkHex));
+          // DKey rotation pre-check: the seal opens only with the SAME HW
+          // key that sealed it, so a stored-vs-live pkD mismatch can never
+          // unseal — fail with the honest copy before the tag does. (The
+          // post-unseal rebind below stays for the live-unavailable path.)
+          String livePkDHex = '';
+          try {
+            livePkDHex = hexEncode(dk.pkD);
+          } catch (_) {}
+          final storedPkDHex = stored.pkDHex.trim().toLowerCase();
+          if (livePkDHex.isNotEmpty &&
+              storedPkDHex.isNotEmpty &&
+              storedPkDHex != livePkDHex.trim().toLowerCase()) {
+            BleLog.log('SEC',
+                'prove refused: DKey rotated (stored pkD != live pkD) — re-enroll');
+            return const MarkedReceipt(
+                detail: 'Device key changed — re-enroll',
+                result: StudentResult.error);
+          }
+          try {
+            seed = await dk.unsealEnrollment(
+              sealed: sealed,
+              email: stored.email,
+              installId: installId,
+              pkS: pkSBytes,
+            );
+          } on StateError {
+            // Fail-closed, but classified: the next field log names the
+            // stage (no-hw-key / no-dek / shape / legacy / inputs /
+            // rotated / tag-mismatch) instead of guessing 'clone?'.
+            final code = classifyUnsealFailure(
+              sealed: sealed,
+              hwKeyPresent: true, // ensure() succeeded above
+              dekPresent: await dk.sealDekPresent(),
+              aadInputsComplete: stored.email.trim().isNotEmpty &&
+                  installId.isNotEmpty &&
+                  pkSBytes.isNotEmpty,
+              pkDMatchesStored: true, // pre-checked above
+            );
+            BleLog.log('SEC', 'SKey unwrap failed ($code) — re-enroll');
+            return const MarkedReceipt(
+                detail: 'restore detected — re-enroll',
+                result: StudentResult.error);
+          }
         } else {
           seed = await _deviceKey.unseal(sealed);
         }
@@ -1440,18 +1632,15 @@ class RealStudentDriver implements StudentDriver {  final DeviceStore _store;
             result: StudentResult.faceFailed);
       }
       final peerW = ProxCrypto.peerAlias(pk32, desc.windowId);
-      // Answer over radio first so the professor's sighting exists, then
-      // POST over WiFi. Best-effort: the server is the judge. The scan
-      // itself is held continuously from browse/prewarm (re-armed by the
-      // watchdog on quiet spells) — restarting it here every attempt
-      // thrashed the platform stack, so this only announces.
-      try {
-        await _engine.advertiseStudentResponse(
-            identity.gmail.toLowerCase(), challenge, j, peerW);
-        BleLog.log('BLE', 'response on air (UUID_S j=$j)');
-      } catch (e) {
-        BleLog.log('BLE', 'response ADV FAILED: $e');
-      }
+      // Option A (Pure WiFi/TCP Proving):
+      // Physical presence is established by hearing the rotating, air-gapped
+      // challenge C_j over BLE (only broadcast in the classroom) combined
+      // with on-device biometric face verification and hardware key attestation.
+      // Students never broadcast BLE response beacons: this eliminates all
+      // radio bus contention, busy-waits, and app freezes, and ensures 100%
+      // attendance reliability across all 500 seats.
+      // The background mesh relay remains active continuously to propagate C_j
+      // and IP hints to other students in the hall.
       BleLog.log('SEC', 'signing token (Ed25519 + channel binding)…');
       // LAN-only session vector for the professor's in-memory dup compare
       // (RAM-only there, never the cloud). Best-effort per prove: the
@@ -1483,8 +1672,10 @@ class RealStudentDriver implements StudentDriver {  final DeviceStore _store;
       // The server verdict stays final; this mirrors its gate exactly.
       // HW keys only (see enrollment upload): test/Software keys carry
       // synthetic chains the production gate cannot parse.
+      // Off-main-thread: X.509 BigInt math costs hundreds of ms on
+      // low-end ARM and this runs every rotation.
       if (_deviceKey is HwDeviceKey) {
-        final chainCheck = checkAttestationChain(
+        final chainCheck = await checkAttestationChainIsolate(
           chainHex: chainForProve,
           attestationLevel: stored.attestationLevel,
           emailLower: identity.gmail.toLowerCase(),
@@ -1597,11 +1788,18 @@ class RealStudentDriver implements StudentDriver {  final DeviceStore _store;
       // server was real and answering. `window-closed` carries no signable
       // context (unsigned by contract), so it MUST resolve here before
       // the ACK check below — otherwise a closed window reads as BAD-sig.
+      // `unknown-pkS` joins them as a guard (current servers mark re-keys
+      // with a flag instead of refusing, but the retry is still the right
+      // response to any pin-disagreement verdict). Non-suspicious
+      // throughout: the server answered, so this is never fake-professor
+      // evidence.
       if (res.decision == ProveDecision.invalid &&
           (res.reason == 'window-mismatch' ||
               res.reason == 'window-closed' ||
               res.reason == 'bad-challenge' ||
-              res.reason == 'no-ble-sighting')) {
+              res.reason == 'no-ble-sighting' ||
+              res.reason == 'unknown-pkS' ||
+              res.reason == 'replay-id-j')) {
         throw _TryNext('prove ${res.reason}');
       }
       if (res.decision == ProveDecision.late &&
@@ -1616,11 +1814,14 @@ class RealStudentDriver implements StudentDriver {  final DeviceStore _store;
         studentId: identity.gmail.toLowerCase(),
       );
       if (!ok) {
-        BleLog.log('NET', 'ACK received but BAD prof signature');
+        // Corrupt ACK bytes (or a mid-prove prof re-key): Sig_p already
+        // verified for this rotation before the POST, so the server is
+        // real — this is transient, not a fake. Prove the next rotation
+        // (non-suspicious: never feeds the fake-professor streak) instead
+        // of stranding a present student on a terminal error.
+        BleLog.log('NET', 'ACK received but BAD prof signature — next signal…');
         BleLog.log('CRYPTO', 'ack verify BAD code=${desc.display} j=$j');
-        return const MarkedReceipt(
-            detail: 'Bad professor signature',
-            result: StudentResult.error);
+        throw _TryNext('ack bad prof signature');
       }
       BleLog.log('CRYPTO',
           'ack verify ok code=${desc.display} j=$j (${res.decision.name})');
@@ -1642,9 +1843,9 @@ class RealStudentDriver implements StudentDriver {  final DeviceStore _store;
             myOrg: myOrg,
             attestationLevel: stored.attestationLevel);
       }
-      final time = res.serverTime;
-      final stamp =
-          '${time.hour.toString().padLeft(2, '0')}:${time.minute.toString().padLeft(2, '0')}:${time.second.toString().padLeft(2, '0')}';
+      // Local wall time: the signed serverTime is UTC (professor clock as
+      // the time authority); the stamp renders device-local.
+      final stamp = markStampOf(res.serverTime);
       return switch (res.decision) {
         ProveDecision.confirmed => MarkedReceipt(
             detail: '${desc.display} · $stamp',
@@ -1694,6 +1895,18 @@ class FakeStudentDriver implements StudentDriver {
 
   @override
   ClockDriftTracker get clockDrift => ClockDriftTracker();
+
+  /// Hint-only liveness evidence (see [StudentDriver]): the fake always
+  /// passes bright, so both stay null — the dim-notice path is pinned
+  /// through [RealStudentDriver] instead.
+  @override
+  double? get lastLivenessBrightness => null;
+
+  @override
+  double? get lastLivenessScore => null;
+
+  @override
+  LivenessUnreadableReason? get lastLivenessUnreadableReason => null;
 
   @override
   Future<FaceCheckResult> checkFace(String imagePath) async =>

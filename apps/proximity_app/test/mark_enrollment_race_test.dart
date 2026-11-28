@@ -32,6 +32,8 @@ import 'package:proximity_app/core/ble_radio.dart';
 import 'package:proximity_app/core/cloud_sync.dart';
 import 'package:proximity_app/core/device_store.dart';
 import 'package:proximity_app/core/enrollment.dart';
+import 'package:proximity_app/core/security/user_presence.dart';
+import 'package:proximity_app/core/sync/device_hardware_id.dart';
 import 'package:proximity_app/core/host_driver.dart';
 import 'package:proximity_app/core/student_driver.dart';
 import 'package:proximity_app/design/app_theme.dart';
@@ -148,6 +150,7 @@ Widget _shellHarness({
           store: ref.watch(deviceStoreProvider),
           verifier: FakeFaceVerifier(),
           deviceKey: FakeDeviceKey(),
+          presenceGate: FakePresenceGate(),
         ),
       ),
     ],
@@ -176,6 +179,13 @@ Future<void> _dismissFlow(WidgetTester t) async {
 }
 
 void main() {
+  // Stub hardware-id source: the account move-gate fans into
+  // entryStudentGate, whose real read awaits native channels whose
+  // Timer-based deadlines never advance under the testWidgets FakeAsync
+  // clock — teardown then fails on the pending Timer.
+  setUp(() => HardwareDeviceIds.source = () async => '');
+  tearDown(
+      () => HardwareDeviceIds.source = getStableHardwareDeviceId);
   Finder onstageOf(Type type) =>
       find.byType(type).hitTestable();
 
@@ -271,6 +281,7 @@ void main() {
             store: ref.watch(deviceStoreProvider),
             verifier: FakeFaceVerifier(),
             deviceKey: FakeDeviceKey(),
+            presenceGate: FakePresenceGate(),
           ),
         ),
       ]);
@@ -326,6 +337,7 @@ void main() {
             store: ref.watch(deviceStoreProvider),
             verifier: FakeFaceVerifier(),
             deviceKey: FakeDeviceKey(),
+            presenceGate: FakePresenceGate(),
           ),
         ),
       ]);
@@ -413,6 +425,7 @@ void main() {
             store: ref.watch(deviceStoreProvider),
             verifier: FakeFaceVerifier(),
             deviceKey: FakeDeviceKey(),
+            presenceGate: FakePresenceGate(),
           ),
         ),
       ]);
@@ -426,18 +439,18 @@ void main() {
       expect(onstageOf(StudentHomeScreen), findsOneWidget);
 
       // Sign-out (linked cleared by entrySignOut ordering): the shell
-      // parks on Accounts and auto-pushes one flow — no crash, never
-      // bare Mark.
+      // parks on Accounts and pushes NOTHING — an unknown account is
+      // unknown, never unenrolled (auto-pushing here was the phantom
+      // enrollment class: a slow auth restore read as unenrolled). No
+      // crash, never bare Mark; signing back in re-resolves from the
+      // account/identity listeners.
       container.read(linkedIdentityProvider.notifier).state = null;
       auth.switchTo(null);
       await _settle(t, 12);
 
-      expect(find.byType(SetupFlowScreen), findsOneWidget);
-      expect(onstageOf(StudentHomeScreen), findsNothing);
-      await _dismissFlow(t);
       expect(find.byType(SetupFlowScreen), findsNothing);
-      expect(onstageOf(StudentAccountScreen), findsOneWidget);
       expect(onstageOf(StudentHomeScreen), findsNothing);
+      expect(onstageOf(StudentAccountScreen), findsOneWidget);
       expect(t.takeException(), isNull);
     });
   });
@@ -476,6 +489,7 @@ void main() {
               store: ref.watch(deviceStoreProvider),
               verifier: FakeFaceVerifier(),
               deviceKey: FakeDeviceKey(),
+              presenceGate: FakePresenceGate(),
             ),
           ),
         ],
@@ -536,6 +550,7 @@ void main() {
             store: ref.watch(deviceStoreProvider),
             verifier: FakeFaceVerifier(),
             deviceKey: FakeDeviceKey(),
+            presenceGate: FakePresenceGate(),
           ),
         ),
       ]);
@@ -595,6 +610,7 @@ void main() {
               store: ref.watch(deviceStoreProvider),
               verifier: FakeFaceVerifier(),
               deviceKey: FakeDeviceKey(),
+              presenceGate: FakePresenceGate(),
             ),
           ),
         ],

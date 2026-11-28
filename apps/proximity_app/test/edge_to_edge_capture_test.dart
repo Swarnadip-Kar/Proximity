@@ -28,6 +28,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:proximity_app/core/auth.dart';
 import 'package:proximity_app/core/device_store.dart';
 import 'package:proximity_app/core/enrollment.dart';
+import 'package:proximity_app/core/security/user_presence.dart';
 import 'package:proximity_app/core/security/integrity.dart';
 import 'package:proximity_app/design/app_theme.dart';
 import 'package:proximity_app/features/face_identity/device_key.dart';
@@ -39,39 +40,12 @@ import 'package:proximity_app/features/setup/enroll_capture_sections.dart';
 import 'package:proximity_app/features/setup/enroll_widgets.dart';
 import 'package:proximity_app/widgets/capture_overlay.dart';
 
+import 'capture_test_helpers.dart';
+
 Widget _themed(Widget child) => MaterialApp(
       theme: proxLightTheme(),
       home: Scaffold(body: child),
     );
-
-/// Test stand-in for a live frame: self-maintains its native aspect
-/// internally (like `CameraPreview`), so the suite can prove the loose
-/// Stack never distorts it.
-class _NativeFeed extends StatelessWidget {
-  final double ratio;
-  const _NativeFeed({required this.ratio});
-
-  @override
-  Widget build(BuildContext context) {
-    return AspectRatio(
-      aspectRatio: ratio,
-      child: const SizedBox.expand(key: Key('feed')),
-    );
-  }
-}
-
-/// The preview Stack: the loose, centered Stack carrying the overlay.
-Finder _previewStackFinder() => find.byWidgetPredicate((w) =>
-    w is Stack &&
-    w.fit == StackFit.loose &&
-    w.alignment == Alignment.center &&
-    w.children.whereType<CaptureOverlay>().isNotEmpty);
-
-/// Strips `//` doc/provenance comments so negative pins only see code.
-String _codeOf(String src) => src
-    .split('\n')
-    .where((l) => !l.trimLeft().startsWith('//'))
-    .join('\n');
 
 Future<EnrollmentController> _keyReady() async {
   final ctl = EnrollmentController(
@@ -80,6 +54,7 @@ Future<EnrollmentController> _keyReady() async {
     store: InMemoryDeviceStore(),
     verifier: FakeFaceVerifier(),
     deviceKey: FakeDeviceKey(),
+    presenceGate: FakePresenceGate(),
   );
   await ctl.signIn();
   await ctl.generateKey();
@@ -138,30 +113,29 @@ void main() {
   // probe-sensitive suites keep the real probe.
   setUp(() => IntegrityGate.probe = const _CleanProbe());
   tearDown(() => IntegrityGate.probe = const PlatformIntegrityProbe());
-  group('edge-to-edge scaffold flags (enroll composer)', () {
-    testWidgets('body extends behind status bar + transparent app bar',
+  group('below-app-bar scaffold flags (enroll composer)', () {
+    testWidgets('body starts below an opaque app bar, inset zero',
         (t) async {
       final ctl = await _keyReady();
       await t.pumpWidget(_captureHarness(ctl: ctl));
       await _openSession(t);
-      // Exactly one fullscreen-extending Scaffold (the capture screen;
-      // the harness home keeps defaults).
+      // The capture screen never extends behind chrome: opaque bar, body
+      // below it (the feed must not slide under the top bar).
       expect(
           find.byWidgetPredicate((w) =>
-              w is Scaffold &&
-              w.extendBodyBehindAppBar &&
-              w.extendBody),
-          findsOneWidget);
-      // Transparent overlay app bar (Cancel action retained).
-      final appBar = t.widget<AppBar>(find.byWidgetPredicate((w) =>
-          w is AppBar && w.backgroundColor == Colors.transparent));
-      expect(appBar.elevation, 0);
+              w is Scaffold && w.extendBodyBehindAppBar),
+          findsNothing);
+      // Opaque app bar (Cancel action retained).
+      expect(
+          find.byWidgetPredicate((w) =>
+              w is AppBar && w.backgroundColor == Colors.transparent),
+          findsNothing);
       expect(find.widgetWithText(TextButton, 'Cancel'), findsOneWidget);
       expect(find.text('Face capture'), findsOneWidget);
-      // Overlay top bar clears the app bar via the additive inset.
+      // Overlay needs no top inset under an opaque bar.
       final overlay =
           t.widget<CaptureOverlay>(find.byType(CaptureOverlay));
-      expect(overlay.topInset, moreOrLessEquals(kToolbarHeight));
+      expect(overlay.topInset, 0.0);
       expect(t.takeException(), isNull);
       await t.tap(find.widgetWithText(TextButton, 'Cancel'));
       await _drain(t);
@@ -169,14 +143,12 @@ void main() {
       expect(t.takeException(), isNull);
     });
 
-    test('composer source pins the fullscreen chrome (source pin)', () {
-      final screen = _codeOf(
+    test('composer source pins the below-bar chrome (source pin)', () {
+      final screen = codeOf(
           File('lib/features/setup/enroll_capture.dart').readAsStringSync());
-      expect(screen.contains('extendBodyBehindAppBar: true'), isTrue);
-      expect(screen.contains('extendBody: true'), isTrue);
-      expect(screen.contains('Colors.transparent'), isTrue);
+      expect(screen.contains('extendBodyBehindAppBar: false'), isTrue);
       expect(screen.contains('overlayTopInset'), isTrue);
-      expect(screen.contains('kToolbarHeight'), isTrue);
+      expect(screen.contains('overlayTopInset: 0.0'), isTrue);
     });
   });
 
@@ -190,8 +162,8 @@ void main() {
       )));
       await t.pump();
       // THE preview Stack (loose + centered, frame + overlay).
-      expect(_previewStackFinder(), findsOneWidget);
-      final stack = t.element(_previewStackFinder()).widget as Stack;
+      expect(previewStackFinder(), findsOneWidget);
+      final stack = t.element(previewStackFinder()).widget as Stack;
       expect(stack.children.first, isA<SizedBox>());
       // No chrome inside the video path: the button floats beside the
       // preview Stack in the outer fullscreen Stack, never inside it.
@@ -218,7 +190,7 @@ void main() {
     });
 
     test('mark source has overlay chrome, zero boxing (source pin)', () {
-      final face = _codeOf(
+      final face = codeOf(
           File('lib/features/mark/face_check.dart').readAsStringSync());
       // Fullscreen overlay structure.
       expect(face.contains('StackFit.loose'), isTrue);
@@ -251,16 +223,15 @@ void main() {
         onScan: () {},
       )));
       await t.pump();
-      expect(_previewStackFinder(), findsOneWidget);
-      expect(
-          find.descendant(
-              of: _previewStackFinder(),
-              matching: find.byWidgetPredicate((w) =>
-                  w is Container ||
-                  w is ColoredBox ||
-                  w is DecoratedBox ||
-                  w is FittedBox)),
-          findsNothing);
+      expect(previewStackFinder(), findsOneWidget);
+      final stack = t.element(previewStackFinder()).widget as Stack;
+      // Frame-path pin (chrome lives inside CaptureOverlay, never around
+      // video): non-overlay direct children are the bare frame.
+      for (final child in stack.children) {
+        if (child is CaptureOverlay) continue;
+        expect(child, isA<SizedBox>(),
+            reason: 'wrapper in frame path: ${child.runtimeType}');
+      }
       expect(t.takeException(), isNull);
       await t.pumpWidget(const SizedBox());
     });
@@ -275,41 +246,43 @@ void main() {
         total: 5,
         nextAngle: 1,
         totalAngles: 5,
-        statusLine: 'Rotate your face slowly, following the glow.',
+        statusLine: enrollCapturePrompt,
         sweepAngle: 0.5,
         saveError: false,
         saveMessage: '',
       )));
       await t.pump();
-      expect(_previewStackFinder(), findsOneWidget);
-      final stack = t.element(_previewStackFinder()).widget as Stack;
+      expect(previewStackFinder(), findsOneWidget);
+      final stack = t.element(previewStackFinder()).widget as Stack;
       expect(stack.children.first, isA<SizedBox>());
       expect(stack.children.whereType<Positioned>(), isEmpty);
-      expect(
-          find.descendant(
-              of: _previewStackFinder(),
-              matching: find.byWidgetPredicate((w) =>
-                  w is Container ||
-                  w is ColoredBox ||
-                  w is DecoratedBox ||
-                  w is FittedBox)),
-          findsNothing);
+      // Same frame-path pin as mark above.
+      for (final child in stack.children) {
+        if (child is CaptureOverlay) continue;
+        expect(child, isA<SizedBox>(),
+            reason: 'wrapper in frame path: ${child.runtimeType}');
+      }
       expect(t.takeException(), isNull);
       await t.pumpWidget(const SizedBox());
     });
 
     test('video-path source has zero treatment (source pin)', () {
-      final sections = _codeOf(File(
+      final sections = codeOf(File(
               'lib/features/setup/enroll_capture_sections.dart')
           .readAsStringSync());
-      final face = _codeOf(
+      final face = codeOf(
           File('lib/features/mark/face_check.dart').readAsStringSync());
-      final overlay = _codeOf(
+      final overlay = codeOf(
           File('lib/widgets/capture_overlay.dart').readAsStringSync());
       final combined = sections + face + overlay;
+      // Full-bleed raw feed: explicit cover math (OverflowBox +
+      // ClipRect) only — zero transforms, no filter. Everything else
+      // stays banned.
+      expect(combined.contains('OverflowBox('), isTrue);
+      expect(combined.contains('ClipRect('), isTrue);
+      expect(combined.contains('FittedBox('), isFalse);
+      expect(combined.contains('BoxFit.cover'), isFalse);
       for (final ban in [
-        'FittedBox(',
-        'BoxFit.cover',
         'BoxFit.fill',
         'BoxFit.contain',
         'BoxFit.fitWidth',
@@ -338,7 +311,8 @@ void main() {
   });
 
   group('chrome avoids the notch (SafeArea overlays)', () {
-    testWidgets('overlay top bar rides in a SafeArea', (t) async {
+    testWidgets('overlay bottom bar is full-bleed, needs no SafeArea',
+        (t) async {
       await t.pumpWidget(_themed(const CaptureOverlay(
         progress: 0.4,
         currentAngle: 1,
@@ -346,11 +320,20 @@ void main() {
       )));
       await t.pump();
       expect(find.byType(LinearProgressIndicator), findsOneWidget);
+      // Full-bleed gauge pinned to the preview bottom edge (not floating
+      // chrome): no SafeArea, no margins — the preview area already ends
+      // above the bottom chrome.
+      final overlayBox = t.getRect(find.byType(CaptureOverlay).first);
+      final barRect = t.getRect(find.byType(LinearProgressIndicator));
+      expect(barRect.left, moreOrLessEquals(overlayBox.left, epsilon: 1));
+      expect(barRect.right, moreOrLessEquals(overlayBox.right, epsilon: 1));
+      expect(barRect.bottom,
+          moreOrLessEquals(overlayBox.bottom, epsilon: 1));
       expect(
           find.ancestor(
               of: find.byType(LinearProgressIndicator),
               matching: find.byType(SafeArea)),
-          findsWidgets);
+          findsNothing);
       expect(t.takeException(), isNull);
       await t.pumpWidget(const SizedBox());
     });
@@ -364,7 +347,7 @@ void main() {
         total: 5,
         nextAngle: 0,
         totalAngles: 5,
-        statusLine: 'Rotate your face slowly, following the glow.',
+        statusLine: enrollCapturePrompt,
         sweepAngle: null,
         saveError: true,
         saveMessage: 'Could not save — try again.',
@@ -397,17 +380,23 @@ void main() {
       await t.pumpWidget(const SizedBox());
     });
 
-    test('overlay chrome is SafeArea-aware (source pin)', () {
-      final overlay = _codeOf(
+    test('chrome SafeArea contract (source pin)', () {
+      // Terminal chrome (bottom bar, Scan fallback) seats itself in
+      // SafeAreas where it lives (sections + face_check). The overlay's
+      // own filling gauge is intentionally full-bleed (no SafeArea): a
+      // progress line at the preview edge — not tappable chrome, not
+      // text — so notch insets must not shrink it.
+      final overlay = codeOf(
           File('lib/widgets/capture_overlay.dart').readAsStringSync());
-      final sections = _codeOf(File(
+      final sections = codeOf(File(
               'lib/features/setup/enroll_capture_sections.dart')
           .readAsStringSync());
-      final face = _codeOf(
+      final face = codeOf(
           File('lib/features/mark/face_check.dart').readAsStringSync());
-      for (final src in [overlay, sections, face]) {
+      for (final src in [sections, face]) {
         expect(src.contains('SafeArea('), isTrue);
       }
+      expect(overlay.contains('SafeArea('), isFalse);
       // Additive inset exists with a byte-identical default.
       expect(overlay.contains('topInset = 0.0'), isTrue);
       expect(sections.contains('overlayTopInset = 0.0'), isTrue);
@@ -430,7 +419,7 @@ void main() {
           canScan: false,
           onScan: _noop,
           previewAspectRatio: ratio,
-          preview: _NativeFeed(ratio: ratio),
+          preview: NativeFeed(ratio: ratio),
         ),
       )));
       await t.pump();
@@ -457,11 +446,11 @@ void main() {
           total: 5,
           nextAngle: 1,
           totalAngles: 5,
-          statusLine: 'Rotate your face slowly, following the glow.',
+          statusLine: enrollCapturePrompt,
           sweepAngle: 0.5,
           saveError: false,
           saveMessage: '',
-          preview: _NativeFeed(ratio: ratio),
+          preview: NativeFeed(ratio: ratio),
           previewAspectRatio: ratio,
         ),
       )));
@@ -555,7 +544,7 @@ void main() {
       expect(overlay.showProgress, isTrue);
       expect(overlay.showBeacon, isTrue);
       expect(find.byType(LinearProgressIndicator), findsOneWidget);
-      expect(find.text(enrollCapturePrompt), findsOneWidget);
+      expect(find.text(enrollTargetPrompt('down')), findsOneWidget);
       expect(find.text(faceCheckPrompt), findsNothing);
       expect(find.text(captureGuidePrompt), findsNothing);
       expect(t.takeException(), isNull);

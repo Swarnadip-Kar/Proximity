@@ -23,6 +23,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:proximity_ble/ble.dart';
 import 'package:proximity_storage/storage.dart';
+import 'records_isolate.dart' show buildMatrixCsvIsolate;
 
 import '../../core/auth.dart';
 import '../../core/cloud_sync.dart';
@@ -281,7 +282,7 @@ class _CourseOverviewScreenState extends ConsumerState<CourseOverviewScreen> {
     if (sel.isEmpty || !mounted) return;
     final acct = ref.read(accountProvider).valueOrNull;
     final csv = exportHeader(
-      buildDateRangeMatrix(sel),
+      await buildMatrixCsvIsolate(sel),
       profName: (acct?.displayName ?? '').trim(),
       className: widget.courseName,
       profEmail: (acct?.email ?? '').trim(),
@@ -289,6 +290,7 @@ class _CourseOverviewScreenState extends ConsumerState<CourseOverviewScreen> {
     final label =
         sel.length == 1 ? _sessionLabel(sel.first) : '${sel.length} sessions';
     BleLog.log('NAV', 'overview ${widget.courseName} → export $label');
+    if (!mounted) return;
     await showCsvPreviewDialog(
       context,
       title: '${widget.courseName} · $label',
@@ -396,17 +398,18 @@ class _CourseOverviewScreenState extends ConsumerState<CourseOverviewScreen> {
             future: store.readHistory(),
             builder: (context, snap) {
               final sessions = _sessions(snap.data ?? const <ClassRecord>[]);
-              // Roster union: everyone ever seen in any session of this course.
+              // Roster union: everyone marked in ≥1 round of any session of
+              // this course. Waiting-only joins never join the union.
               // Newcomers from later classes read as absent in earlier ones,
               // matching the matrix exports.
               final rosterCount = courseRoster(sessions).length;
-              // Total Students: unique attendees present in ≥1 session.
-              // Present = confirmed (intersection of all windows, trailing
-              // empties trimmed — same as presentCount / export-matrix P);
-              // unioned across sessions (union, not sum) so repeat
+              // Total Students: unique attendees marked in ≥1 round of ≥1
+              // session (present or partial — any `true` mark counts, plus
+              // dup auto-absent flagged rows which did mark).
+              // Unioned across sessions (union, not sum) so repeat
               // attendees count once. Empty course → 0, still rendered.
               final totalStudents = <String>{
-                for (final s in sessions) ...s.confirmedEmails,
+                for (final s in sessions) ...s.rosterEmails,
               }.length;
               return SelectionScope(
                 child: _OverviewBody(
@@ -696,7 +699,7 @@ class _OverviewBodyState extends ConsumerState<_OverviewBody> {
                         child: Builder(
                           builder: (context) {
                             final partial =
-                                partialCountOf(r.windows, r.allEmails);
+                                partialCountOf(r.windows, r.rosterEmails);
                             final absent =
                                 (rosterCount - r.presentCount - partial)
                                     .clamp(0, 1 << 30);

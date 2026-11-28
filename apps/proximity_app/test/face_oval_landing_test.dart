@@ -3,9 +3,10 @@
 // - Guide is a TRUE portrait oval (taller than wide) via drawOval on every
 //   viewport — phone + desktop, portrait + landscape sensor boxes. Paint,
 //   preview sizing, and thresholds below are untouched (static shape only).
-// - Beacon rides the oval rim; the slim progress bar stays above and the
-//   one prompt line stays below the oval (clear of the face zone, incl.
-//   small screens) — asserted geometrically + on-widget, never by pixels.
+// - Beacon rides the oval rim; the slim progress bar stays at the bottom
+//   and the one prompt line stays above the oval (clear of the face zone,
+//   incl. small screens) — asserted geometrically + on-widget, never by
+//   pixels.
 // - Landing: "Be there / Be marked" gone; "PROXIMITY" in brand purple moved
 //   top -> center with the same treatment; "Campus Attendance System"
 //   header sits at the top in contentSecondary. Colors asserted via design
@@ -20,11 +21,7 @@ import 'package:proximity_app/features/setup/welcome_sections.dart';
 import 'package:proximity_app/screens/face_capture.dart';
 import 'package:proximity_app/widgets/capture_overlay.dart';
 
-/// Strips `//` doc/provenance comments so source pins only see code.
-String _codeOf(String src) => src
-    .split('\n')
-    .where((l) => !l.trimLeft().startsWith('//'))
-    .join('\n');
+import 'capture_test_helpers.dart';
 
 Future<void> _settleHero(WidgetTester t) async {
   await t.pump();
@@ -35,6 +32,19 @@ Future<void> _settleHero(WidgetTester t) async {
 
 void main() {
   group('face-guide oval geometry (pure)', () {
+    test('marking capture surface: cover, black, retry (source pin)', () {
+      // Regression pin for the boxed/short marking preview (letterboxed
+      // AspectRatio on a light scaffold = white side borders) and the
+      // dead-end failed start (Capture disabled with no controller).
+      final src = codeOf(
+          File('lib/screens/face_capture.dart').readAsStringSync());
+      expect(src.contains('OverflowBox('), isTrue);
+      expect(src.contains('ClipRect('), isTrue);
+      expect(src.contains('AspectRatio('), isFalse);
+      expect(src.contains('backgroundColor: Colors.black'), isTrue);
+      expect(src.contains('_retryStart'), isTrue);
+    });
+
     test('CaptureOverlay guide stays taller than wide: phone + desktop',
         () {
       const viewports = [
@@ -69,12 +79,12 @@ void main() {
         expect(beacon.width, greaterThan(0));
         expect(beacon.height, greaterThan(0));
         // Phone portrait follows the shared enrollment-guide fractions
-        // (0.80w x 0.60h, no clamp) — one face size on both flows.
+        // (0.56w x 0.51h, no clamp) — one face size on both flows.
         if (size == const Size(390, 844)) {
           expect(beacon.width,
-              moreOrLessEquals(size.width * 0.80, epsilon: 0.01));
+              moreOrLessEquals(size.width * 0.56, epsilon: 0.01));
           expect(beacon.height,
-              moreOrLessEquals(size.height * 0.60, epsilon: 0.01));
+              moreOrLessEquals(size.height * 0.51, epsilon: 0.01));
         }
       }
     });
@@ -90,7 +100,7 @@ void main() {
       }
     });
 
-    test('prompt top stays clear below the oval on phone + desktop', () {
+    test('prompt top sits above the oval on phone + desktop', () {
       const cases = [
         (Size(390, 844), 9 / 16),
         (Size(360, 640), 9 / 16),
@@ -101,19 +111,40 @@ void main() {
       for (final c in cases) {
         final oval = CaptureOverlay.guideRectForAspect(c.$1, c.$2);
         final top = CaptureOverlay.promptTopFor(c.$1, oval);
-        expect(top, greaterThanOrEqualTo(oval.bottom + ProxSpacing.md - 0.01),
+        expect(top, lessThanOrEqualTo(oval.top - ProxSpacing.md + 0.01),
             reason: 'prompt must clear the face zone: ${c.$1} @${c.$2}');
-        expect(top, lessThanOrEqualTo(c.$1.height - ProxSpacing.xxl));
+        expect(top, greaterThanOrEqualTo(0.0));
+        // Chip slot shares the text geometry (paint and widget agree).
+        final slot = CaptureOverlay.promptSlotFor(c.$1, oval);
+        expect(slot.left,
+            moreOrLessEquals(CaptureOverlay.promptSideMargin));
+        expect(slot.right,
+            moreOrLessEquals(c.$1.width - CaptureOverlay.promptSideMargin));
+        expect(slot.bottom,
+            moreOrLessEquals(oval.top - ProxSpacing.md, epsilon: 0.01));
+        expect(slot.top, moreOrLessEquals(top, epsilon: 0.01));
       }
     });
 
     test('painter draws a true oval, never a rounded rect (source pin)', () {
-      final overlay = _codeOf(
+      final overlay = codeOf(
           File('lib/widgets/capture_overlay.dart').readAsStringSync());
       expect(overlay.contains('drawOval('), isTrue);
-      expect(overlay.contains('drawRRect('), isFalse);
-      expect(overlay.contains('RRect.'), isFalse);
-      final still = _codeOf(
+      // RRect exists only inside the guidance wheels (1D yaw/pitch
+      // tracks): the face guide itself stays drawOval — any RRect above
+      // the wheels painter means the oval regressed to a rounded rect.
+      final wheelsAt = overlay.indexOf('void _paintWheelTrack');
+      expect(wheelsAt, isNot(-1));
+      var idx = 0;
+      while (true) {
+        idx = overlay.indexOf('drawRRect(', idx);
+        if (idx == -1) break;
+        expect(idx, greaterThan(wheelsAt),
+            reason: 'RRect outside the wheels painter');
+        idx++;
+      }
+      expect(overlay.contains('RRect.'), isTrue); // wheels rails only
+      final still = codeOf(
           File('lib/screens/face_capture.dart').readAsStringSync());
       expect(still.contains('drawOval('), isTrue);
       expect(still.contains('drawRRect('), isFalse);
@@ -159,17 +190,23 @@ void main() {
       final promptRect = t.getRect(find.text(captureGuidePrompt));
       final barRect = t.getRect(find.byType(LinearProgressIndicator));
       final ovalShifted = oval.shift(overlayBox.topLeft);
-      expect(promptRect.top,
-          greaterThanOrEqualTo(ovalShifted.bottom + ProxSpacing.md - 2.0),
+      // Prompt lives above the oval now (a two-line slot + gap): its
+      // bottom must clear the face zone.
+      expect(promptRect.bottom,
+          lessThanOrEqualTo(ovalShifted.top - ProxSpacing.md + 2.0),
           reason: 'prompt $promptRect overlaps oval $ovalShifted @${w}x$h');
-      expect(barRect.bottom, lessThanOrEqualTo(ovalShifted.top),
+      // Bottom filling gauge: full-bleed at the preview edge, below the
+      // oval, never overlapping it or the prompt.
+      expect(barRect.top, greaterThanOrEqualTo(ovalShifted.bottom - 1.0),
           reason: 'bar $barRect overlaps oval $ovalShifted @${w}x$h');
+      expect(barRect.bottom,
+          moreOrLessEquals(overlayBox.bottom, epsilon: 1.5));
       expect(promptRect.overlaps(barRect), isFalse);
       expect(t.takeException(), isNull);
       await t.pumpWidget(const SizedBox());
     }
 
-    testWidgets('phone 390x844 portrait sensor: bar above, prompt below',
+    testWidgets('phone 390x844 portrait sensor: bar fills bottom, prompt above',
         (t) async {
       await checkChrome(t, w: 390, h: 844, aspect: 9 / 16);
     });
@@ -202,6 +239,27 @@ void main() {
         await t.pumpWidget(const SizedBox());
         t.view.resetPhysicalSize();
         t.view.resetDevicePixelRatio();
+      }
+    });
+
+    testWidgets('assist flag wires the edge ring (default off)', (t) async {
+      for (final assist in [false, true]) {
+        await t.pumpWidget(MaterialApp(
+          theme: proxLightTheme(),
+          home: Scaffold(
+            body: FaceCaptureOvalOverlay(progress: 0.5, assist: assist),
+          ),
+        ));
+        await t.pump();
+        expect(
+            t
+                .widget<FaceCaptureOvalOverlay>(
+                    find.byType(FaceCaptureOvalOverlay))
+                .assist,
+            assist);
+        expect(find.byType(CustomPaint), findsWidgets);
+        expect(t.takeException(), isNull);
+        await t.pumpWidget(const SizedBox());
       }
     });
   });

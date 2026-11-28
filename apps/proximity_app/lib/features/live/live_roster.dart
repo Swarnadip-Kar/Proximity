@@ -13,7 +13,9 @@
 //
 // One roster, single-purpose blocks sharing the same data: [LiveRosterBody]
 // composes [WaitingListSection], [DupFlagSection], then
-// [MarkedRosterSection] (search + [PresentSection] + [PartialSection]).
+// [MarkedRosterSection] (search + Attendance summary + the Present/Partial/
+// Absent list chosen by the filter badges; entry defaults to Present and
+// the active list name shares the `Attendance` header line).
 // Manual inbox + direct add NEVER compose here — they live behind the
 // sub-nav as their own sections (the inbox/add screens composing the
 // `features/manual_attendance/` module, §4.8). The search
@@ -67,6 +69,27 @@ Widget rosterTrustTag(bool faceFlag, {bool isDup = false}) {
   return faceFlag
       ? const VerdictBadge(status: ProxStatus.review, label: 'Unverified')
       : const VerdictBadge(status: ProxStatus.marked, label: 'Verified');
+}
+
+/// Status pills for one marked row (prof live view): Late + trust tag.
+///
+/// Renders as a left-aligned footer Wrap BELOW the name/email lines (same
+/// rule as the student browse tiles) — never beside the name. Two pills
+/// beside the title squeezed long names to 2-3 chars on 360dp phones.
+/// A Wrap (not Row) so Late + Verified flow to two lines on narrow
+/// screens instead of overflowing. Pure for unit tests.
+Widget rosterStatusFooter(bool late, bool faceFlag, {bool isDup = false}) {
+  return Align(
+    alignment: Alignment.centerLeft,
+    child: Wrap(
+      spacing: ProxSpacing.xs,
+      runSpacing: ProxSpacing.xs,
+      children: [
+        if (late) const VerdictBadge(status: ProxStatus.late),
+        rosterTrustTag(faceFlag, isDup: isDup),
+      ],
+    ),
+  );
 }
 
 /// Swipe-to-remove row: professor eject with a confirm step. Renders the
@@ -240,6 +263,23 @@ class LiveRosterBody extends StatelessWidget {
   /// by the host screen). Null keeps the legacy tally-size ceiling.
   final int? rosterTotal;
 
+  /// Course roster for the absent list (history union, newest name/roll
+  /// wins — see `courseRoster`). Empty keeps the legacy count-only absent
+  /// (no absent names to list).
+  final List<RosterEntry> roster;
+
+  /// Live-open round number from the host ([TakeAttendanceScreen._windowNo]).
+  /// The tally only notes a round at Stop (never at open, so the
+  /// intersection cannot collapse mid-round) — without this the `Class N`
+  /// header lags one round behind while a round is live. Maxed with the
+  /// tally's newest noted round, never counted.
+  final int liveWindowNo;
+
+  /// Completed sessions of this course before this visit (see
+  /// [MarkedRosterSection.sessionOffset]): forwarded for the cumulative
+  /// `Class N` header. 0 = legacy in-visit numbering.
+  final int sessionOffset;
+
   const LiveRosterBody({
     super.key,
     required this.waitingRows,
@@ -250,6 +290,9 @@ class LiveRosterBody extends StatelessWidget {
     this.onRemoveStudent,
     this.includeWaiting = true,
     this.rosterTotal,
+    this.roster = const [],
+    this.liveWindowNo = 0,
+    this.sessionOffset = 0,
   });
 
   @override
@@ -273,7 +316,10 @@ class LiveRosterBody extends StatelessWidget {
             tally: tally,
             onRemove: onRemoveStudent,
             rosterTotal: rosterTotal,
-            groups: groups),
+            roster: roster,
+            groups: groups,
+            liveWindowNo: liveWindowNo,
+            sessionOffset: sessionOffset),
       ],
     );
   }
@@ -333,8 +379,7 @@ class PresentSection extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       children: [
         if (confirmedRows.isEmpty)
-          const ProxEmptyLine(
-              'Nobody present in every round yet — partials stay listed below.')
+          const ProxEmptyLine('Nobody present in every round yet.')
         else
           // No entrance motion on present rows (see the settle note
           // above): same card row, instant mount — the cascade would
@@ -359,17 +404,9 @@ class PresentSection extends StatelessWidget {
                   subtitle:
                       '${rosterSubtitle(r.roll, r.email)}${r.late ? ' · late' : ''}',
                   photoUrl: r.photoUrl,
-                  status: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (r.late) ...[
-                        const VerdictBadge(status: ProxStatus.late),
-                        const SizedBox(width: ProxSpacing.xs),
-                      ],
-                      rosterTrustTag(r.faceFlag,
-                          isDup: (groups[r.email] ?? const {}).isNotEmpty),
-                    ],
-                  ),
+                  status: null,
+                  footer: rosterStatusFooter(r.late, r.faceFlag,
+                      isDup: (groups[r.email] ?? const {}).isNotEmpty),
                   roundTrail: rosterTickPills(r.wins, windowNos),
                 ),
               ),
@@ -422,17 +459,9 @@ class PartialSection extends StatelessWidget {
                 subtitle:
                     '${rosterSubtitle(r.roll, r.email)}${r.late ? ' · late' : ''}',
                 photoUrl: r.photoUrl,
-                status: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (r.late) ...[
-                      const VerdictBadge(status: ProxStatus.late),
-                      const SizedBox(width: ProxSpacing.xs),
-                    ],
-                    rosterTrustTag(r.faceFlag,
-                        isDup: (groups[r.email] ?? const {}).isNotEmpty),
-                  ],
-                ),
+                status: null,
+                footer: rosterStatusFooter(r.late, r.faceFlag,
+                    isDup: (groups[r.email] ?? const {}).isNotEmpty),
                 roundTrail: rosterTickPills(r.wins, windowNos),
               ),
             ),
@@ -442,13 +471,19 @@ class PartialSection extends StatelessWidget {
   }
 }
 
-/// Attendance summary: `Attendance` title + `Present n` (green, marked)
-/// + `Partial m` (yellow, late) + `Absent k` (red, absent) badges, then
-/// the same tri-color share bar as the session cards. Same `VerdictBadge`
-/// + `SessionShareBar` components as the records rows — no new pills, no
-/// raw colors, no copy-paste. Counts come from the already-filtered
-/// intersection gate above (search narrows present; partials hide under
-/// search, count reads 0).
+/// Roster filter behind the tappable Present/Partial/Absent badges.
+/// Entry defaults to [present]; tapping a badge narrows the list to that
+/// verdict, tapping the selected one again returns to the combined [all]
+/// view.
+enum RosterFilter { all, present, partial, absent }
+
+/// Attendance summary: `Attendance` title + tappable `Present n` (green,
+/// marked) + `Partial m` (yellow, late) + `Absent k` (red, absent) badges,
+/// then the same tri-color share bar as the session cards. Same
+/// `VerdictBadge` + `SessionShareBar` components as the records rows — no
+/// new pills, no raw colors, no copy-paste. Counts are always the
+/// unfiltered totals (search only narrows the list below, never the
+/// counts); the selected badge reads `active` so the filter is visible.
 class _AttendanceSummary extends StatelessWidget {
   final int present;
   final int partial;
@@ -458,23 +493,51 @@ class _AttendanceSummary extends StatelessWidget {
   /// → no trailing, header reads exactly as before).
   final int classNo;
 
+  /// Active filter tab (highlights its badge via `active`).
+  final RosterFilter selected;
+
+  /// Tapping a badge selects its filter (tapping the selected one again
+  /// returns to [RosterFilter.all]). Null = read-only badges.
+  final ValueChanged<RosterFilter>? onSelect;
+
   const _AttendanceSummary({
     required this.present,
     required this.partial,
     required this.absent,
     this.classNo = 0,
+    this.selected = RosterFilter.all,
+    this.onSelect,
   });
 
   /// One badge cell: equal third of the row, scales down instead of
   /// wrapping — the trio always fits one line (same contract as the
-  /// session-card counts row).
-  Widget _cell(VerdictBadge badge) => Expanded(
-        child: FittedBox(
-          fit: BoxFit.scaleDown,
-          alignment: Alignment.center,
-          child: badge,
+  /// session-card counts row). Tappable when [onSelect] is set; the
+  /// selected badge carries the visible ring via
+  /// [SelectableVerdictBadge] (tapping the selected one returns to all).
+  Widget _cell({
+    required ProxStatus status,
+    required String label,
+    required RosterFilter filter,
+    required String semanticLabel,
+  }) {
+    final tap = onSelect;
+    return Expanded(
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        alignment: Alignment.center,
+        child: SelectableVerdictBadge(
+          status: status,
+          label: label,
+          selected: selected == filter,
+          onTap: tap == null
+              ? null
+              : () =>
+                  tap(filter == selected ? RosterFilter.all : filter),
+          semanticLabel: semanticLabel,
         ),
-      );
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -482,44 +545,74 @@ class _AttendanceSummary extends StatelessWidget {
     // Header copies the Add-tab contract exactly (ProxSectionHeader:
     // gradient accent bar + 17px title, zero padding); badges + bar sit
     // below it, mirroring the session-card stack minus course/date. The
-    // live round number rides the header trailing slot ("Class 3") —
-    // the title itself stays exact 'Attendance'.
+    // active list name + live round number share the header trailing
+    // line: title left, list name centred, `Class 3` right — the title
+    // itself stays exact 'Attendance', and the combined `all` view keeps
+    // the legacy Class-only trailing.
+    final listWord = switch (selected) {
+      RosterFilter.present => 'Present list',
+      RosterFilter.partial => 'Partial list',
+      RosterFilter.absent => 'Absent list',
+      RosterFilter.all => null,
+    };
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        ProxSectionHeader(
-          title: 'Attendance',
-          padding: EdgeInsets.zero,
-          // Class number reads at the SAME size as the title (one
-          // header line, two facts — never a shrunken caption).
-          trailing: classNo > 0
-              ? Text(
-                  'Class $classNo',
-                  style: ProxType.title(color: c.contentPrimary).copyWith(
-                    fontSize: 17,
-                    letterSpacing: -0.2,
-                  ),
-                )
-              : null,
+        // Title left, `Class N` right; the active list name is centred
+        // on the same line (overlay, so no extra row and the header's
+        // own layout is untouched).
+        Stack(
+          alignment: Alignment.center,
+          children: [
+            ProxSectionHeader(
+              title: 'Attendance',
+              padding: EdgeInsets.zero,
+              // Class number reads at the SAME size as the title (one
+              // header line, two facts — never a shrunken caption).
+              trailing: classNo <= 0
+                  ? null
+                  : Text(
+                      'Class $classNo',
+                      style: ProxType.title(color: c.contentPrimary)
+                          .copyWith(fontSize: 17, letterSpacing: -0.2),
+                    ),
+            ),
+            if (listWord != null)
+              IgnorePointer(
+                child: Text(
+                  listWord,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ProxType.body(color: c.contentPrimary)
+                      .copyWith(fontWeight: FontWeight.w600),
+                ),
+              ),
+          ],
         ),
         const SizedBox(height: ProxSpacing.xs),
         Row(
           children: [
-            _cell(VerdictBadge(
+            _cell(
               status: ProxStatus.marked,
               label: 'Present $present',
-            )),
+              filter: RosterFilter.present,
+              semanticLabel: 'Show present list',
+            ),
             const SizedBox(width: ProxSpacing.xs),
-            _cell(VerdictBadge(
+            _cell(
               status: ProxStatus.late,
               label: 'Partial $partial',
-            )),
+              filter: RosterFilter.partial,
+              semanticLabel: 'Show partial list',
+            ),
             const SizedBox(width: ProxSpacing.xs),
-            _cell(VerdictBadge(
+            _cell(
               status: ProxStatus.absent,
               label: 'Absent $absent',
-            )),
+              filter: RosterFilter.absent,
+              semanticLabel: 'Show absent list',
+            ),
           ],
         ),
         const SizedBox(height: ProxSpacing.sm),
@@ -533,29 +626,49 @@ class _AttendanceSummary extends StatelessWidget {
   }
 }
 
-/// Search + present (intersection) + partial + dup-absent. Owns the search
-/// field state and the intersection-gated filtering; renders via
-/// [RosterSearchField], driver reads and filtering are unchanged).
+/// Search + present (intersection) + partial + absent. Owns the search
+/// field state, the Present/Partial/Absent filter tabs, and the
+/// intersection-gated filtering; renders via [RosterSearchField].
 class MarkedRosterSection extends StatefulWidget {
   final TallyStore tally;
 
-  /// Professor eject sink, threaded to present + partial + dup-absent rows.
+  /// Professor eject sink, threaded to present + partial + absent rows.
   final Future<bool> Function(String email)? onRemove;
 
   /// Class-strength ceiling for the absent count (history union, loaded
   /// by the host screen). Null keeps the legacy tally-size ceiling.
+  /// Ignored when [roster] is non-empty (absent = listed names instead).
   final int? rosterTotal;
+
+  /// Course roster for the absent list (history union — see `courseRoster`).
+  /// Empty keeps the legacy count-only absent (dup rows still list).
+  final List<RosterEntry> roster;
 
   /// Symmetric dup groups (see [PresentSection.groups]): drives red
   /// Duplicate pills + the auto-absent row list below.
   final Map<String, Set<String>> groups;
+
+  /// Live-open round number from the host (see [LiveRosterBody.liveWindowNo]).
+  /// Maxed with the tally's newest noted round so `Class N` stays true
+  /// while a round is live (the tally notes at Stop, never at open).
+  final int liveWindowNo;
+
+  /// Completed sessions of this course BEFORE this visit (history records
+  /// excluding this visit's own draft record). Added to the in-visit
+  /// round for the `Class N` header only — round identity, present-in-
+  /// every-round logic, and trail pills stay visit-scoped. 0 keeps the
+  /// legacy in-visit numbering byte-for-byte.
+  final int sessionOffset;
 
   const MarkedRosterSection(
       {super.key,
       required this.tally,
       this.onRemove,
       this.rosterTotal,
-      this.groups = const {}});
+      this.roster = const [],
+      this.groups = const {},
+      this.liveWindowNo = 0,
+      this.sessionOffset = 0});
 
   @override
   State<MarkedRosterSection> createState() => _MarkedRosterSectionState();
@@ -564,49 +677,131 @@ class MarkedRosterSection extends StatefulWidget {
 class _MarkedRosterSectionState extends State<MarkedRosterSection> {
   String _search = '';
 
+  /// Entry defaults to the Present list (professors open the roster to
+  /// see who is in, then tab to Partial/Absent; the selected badge
+  /// toggles back to the combined `all` view).
+  RosterFilter _filter = RosterFilter.present;
+
+  bool _matches(String query, String email, String name, String roll) {
+    if (query.isEmpty) return true;
+    final q = query.toLowerCase();
+    return email.contains(q) ||
+        name.toLowerCase().contains(q) ||
+        roll.toLowerCase().contains(q);
+  }
+
   @override
   Widget build(BuildContext context) {
     final tally = widget.tally;
-    final present = tally.confirmedCount;
     final windowNos = tally.windowNos;
     // Live round number (max, not count): sparse numbering after a discard
-    // must still read Class N as the newest round, never the count.
-    final windowsTaken = windowNos.isEmpty ? 0 : windowNos.last;
-    // Intersection + partials: search narrows the confirmed set but keeps
-    // the intersection gate (a partial never promotes via search).
-    final confirmedRows = _search.isEmpty
-        ? tally.confirmed
-        : tally.search(_search).where((r) {
-            if (windowNos.isEmpty) return r.wins.isNotEmpty;
+    // ([1,2,5]) must still read Class N as the newest round, never the
+    // count — and a live-open round with no marks yet (noted only at Stop)
+    // must already count, via the host's live window number.
+    final notedTaken = windowNos.isEmpty ? 0 : windowNos.last;
+    final windowsTaken =
+        widget.liveWindowNo > notedTaken ? widget.liveWindowNo : notedTaken;
+    // Unfiltered totals: counts never move with search or the filter tabs
+    // (the old search-narrowed counts read 0 mid-typing).
+    final presentRowsAll = tally.confirmed;
+    final partialRowsAll = windowNos.isEmpty
+        ? const <AttendanceRecord>[]
+        : tally.presentAny.where((r) {
             for (final w in windowNos) {
-              if (!r.wins.contains(w)) return false;
+              if (!r.wins.contains(w)) return true;
             }
-            return true;
+            return false;
           }).toList();
-    final partialRows = _search.isEmpty
-        ? tally.presentAny.where((r) {
-            if (windowNos.isEmpty) return false;
-            var all = true;
-            for (final w in windowNos) {
-              if (!r.wins.contains(w)) {
-                all = false;
-                break;
-              }
-            }
-            return !all;
-          }).toList()
+    // Tally rows with no marks at all: dup auto-absent (wins stripped,
+    // still grouped) plus ensure-only rows. Listed explicitly — they
+    // vanish from presentAny (wins empty).
+    //
+    // Membership rule: waiting-only joins (ensure without a mark) are not
+    // course members until they mark ≥1 round anywhere. Dup-stripped rows
+    // did mark (wins stripped by review) so they stay absent; plain empty
+    // rows count as absent only when they are on the course roster
+    // (marked in a prior class) — otherwise they are just waiting, never
+    // absent.
+    final emptyRowsAll =
+        tally.search('').where((r) => r.wins.isEmpty).toList();
+    final historyEmails = {for (final m in widget.roster) m.email};
+    final dupEmptyAll = [
+      for (final r in emptyRowsAll)
+        if ((widget.groups[r.email] ?? const {}).isNotEmpty) r,
+    ];
+    final plainEmptyInHistory = [
+      for (final r in emptyRowsAll)
+        if ((widget.groups[r.email] ?? const {}).isEmpty &&
+            historyEmails.contains(r.email))
+          r,
+    ];
+    // History-union absentees: on the course roster but marked nowhere
+    // this visit (and not already listed as an empty tally row).
+    final emptyEmails = {for (final r in emptyRowsAll) r.email};
+    final markedAny = {for (final r in tally.presentAny) r.email};
+    final historyAbsentAll = [
+      for (final m in widget.roster)
+        if (!markedAny.contains(m.email) &&
+            !emptyEmails.contains(m.email))
+          m,
+    ];
+    final present = presentRowsAll.length;
+    final partial = partialRowsAll.length;
+    final int absent;
+    // Absent list rows when the roster is known (used by the tab below).
+    final List<AttendanceRecord> emptyAbsentRows;
+    if (widget.roster.isNotEmpty) {
+      emptyAbsentRows = [...dupEmptyAll, ...plainEmptyInHistory];
+      absent = historyAbsentAll.length + emptyAbsentRows.length;
+    } else {
+      // No course history: absent starts at class strength (roster:
+      // marked + dup auto-absent), not the live tally size (waiting-only
+      // joins must not inflate it). Maxes with the live roster size so
+      // newcomers never shrink the ceiling mid-visit.
+      emptyAbsentRows = dupEmptyAll;
+      final markedSize = tally.rosterCount;
+      final ceiling =
+          widget.rosterTotal != null && widget.rosterTotal! > markedSize
+              ? widget.rosterTotal!
+              : markedSize;
+      absent = (ceiling - present - partial).clamp(0, 1 << 30);
+    }
+    // Search narrows each list below (counts stay total). The intersection
+    // gate lives in the tally reads above, so a partial never promotes
+    // via search.
+    final confirmedRows = [
+      for (final r in presentRowsAll)
+        if (_matches(_search, r.email, r.name, r.roll)) r,
+    ];
+    final partialRows = [
+      for (final r in partialRowsAll)
+        if (_matches(_search, r.email, r.name, r.roll)) r,
+    ];
+    final dupAbsentRows = [
+      for (final r in dupEmptyAll)
+        if (_matches(_search, r.email, r.name, r.roll)) r,
+    ];
+    // Plain waiting-only rows are absent only when on the course roster;
+    // with no roster history there is no absent list beyond dup review.
+    final plainEmptyRows = widget.roster.isNotEmpty
+        ? [
+            for (final r in plainEmptyInHistory)
+              if (_matches(_search, r.email, r.name, r.roll)) r,
+          ]
         : const <AttendanceRecord>[];
-    // Dup auto-absent rows: wins stripped (empty) but still grouped — the
-    // row, name and faceFlag stay so exports read Absent, flagged. They
-    // vanish from presentAny (wins empty), so list them explicitly here
-    // with red Duplicate pills instead of letting them disappear. Hidden
-    // during search (search narrows present only, same as partials).
-    final dupAbsentRows = _search.isEmpty
-        ? tally.search('').where((r) {
-            if (r.wins.isNotEmpty) return false;
-            return (widget.groups[r.email] ?? const {}).isNotEmpty;
-          }).toList()
-        : const <AttendanceRecord>[];
+    final historyAbsent = [
+      for (final m in historyAbsentAll)
+        if (_matches(_search, m.email, m.name, m.roll)) m,
+    ];
+    final showPresent =
+        _filter == RosterFilter.all || _filter == RosterFilter.present;
+    final showPartial =
+        _filter == RosterFilter.all || _filter == RosterFilter.partial;
+    // The Absent tab lists everyone missing: history-union absentees plus
+    // every unmarked tally row. The legacy `all` view keeps its exact
+    // composition (present + partial + dup-absent rows only).
+    final showAbsentLegacy = _filter == RosterFilter.all;
+    final showAbsentTab = _filter == RosterFilter.absent;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -616,43 +811,40 @@ class _MarkedRosterSectionState extends State<MarkedRosterSection> {
           onChanged: (v) => setState(() => _search = v),
         ),
         const SizedBox(height: ProxSpacing.sm),
-        Builder(
-          builder: (context) {
-            // Ceiling: history union when the host knows it (absent
-            // starts at class strength), else the live tally size. Maxes
-            // with the live size so newcomers never shrink the ceiling
-            // mid-visit. Recomputed every build — ticks and marks update
-            // it live.
-            final ceiling = widget.rosterTotal != null &&
-                    widget.rosterTotal! > widget.tally.size
-                ? widget.rosterTotal!
-                : widget.tally.size;
-            final absent =
-                (ceiling - present - partialRows.length).clamp(0, 1 << 30);
-            return _AttendanceSummary(
-              present: present,
-              partial: partialRows.length,
-              absent: absent,
-              classNo: windowsTaken,
-            );
-          },
+        _AttendanceSummary(
+          present: present,
+          partial: partial,
+          absent: absent,
+          // Cumulative session label: ONE per visit (prior completed
+          // sessions + 1) — every round of this visit is the same class,
+          // so R2 of class 20 never reads 21. Logic below this line stays
+          // visit-scoped — only the header adds the offset.
+          classNo: widget.sessionOffset + 1,
+          selected: _filter,
+          onSelect: (f) => setState(() => _filter = f),
         ),
         const SizedBox(height: ProxSpacing.sm),
-        PresentSection(
-          present: present,
-          windowsTaken: windowsTaken,
-          confirmedRows: confirmedRows,
-          windowNos: windowNos,
-          groups: widget.groups,
-          onRemove: widget.onRemove,
-        ),
-        PartialSection(
-          partialRows: partialRows,
-          windowNos: windowNos,
-          groups: widget.groups,
-          onRemove: widget.onRemove,
-        ),
-        if (dupAbsentRows.isNotEmpty) ...[
+        if (showPresent)
+          PresentSection(
+            present: present,
+            windowsTaken: windowsTaken,
+            confirmedRows: confirmedRows,
+            windowNos: windowNos,
+            groups: widget.groups,
+            onRemove: widget.onRemove,
+          ),
+        if (showPartial)
+          if (partialRows.isNotEmpty)
+            PartialSection(
+              partialRows: partialRows,
+              windowNos: windowNos,
+              groups: widget.groups,
+              onRemove: widget.onRemove,
+            )
+          else if (_filter == RosterFilter.partial)
+            const ProxEmptyLine(
+                'No partials — everyone marked is present in every round.'),
+        if (showAbsentLegacy && dupAbsentRows.isNotEmpty) ...[
           const SizedBox(height: ProxSpacing.sm),
           for (final r in dupAbsentRows)
             Padding(
@@ -667,21 +859,70 @@ class _MarkedRosterSectionState extends State<MarkedRosterSection> {
                   subtitle:
                       '${rosterSubtitle(r.roll, r.email)}${r.late ? ' · late' : ''}',
                   photoUrl: r.photoUrl,
-                  status: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (r.late) ...[
-                        const VerdictBadge(status: ProxStatus.late),
-                        const SizedBox(width: ProxSpacing.xs),
-                      ],
-                      rosterTrustTag(r.faceFlag, isDup: true),
-                    ],
-                  ),
+                  status: null,
+                  footer: rosterStatusFooter(r.late, r.faceFlag, isDup: true),
                   roundTrail: rosterTickPills(r.wins, windowNos),
                 ),
               ),
             ),
         ],
+        if (showAbsentTab)
+          if (historyAbsent.isEmpty &&
+              dupAbsentRows.isEmpty &&
+              plainEmptyRows.isEmpty)
+            const ProxEmptyLine(
+                'Nobody absent — everyone on the roster is marked.')
+          else ...[
+            for (final r in dupAbsentRows)
+              Padding(
+                key: ValueKey<String>('dupabsent-${r.email}'),
+                padding: const EdgeInsets.only(bottom: ProxSpacing.sm),
+                child: RemovableRosterRow(
+                  email: r.email,
+                  displayName: r.name.isNotEmpty ? r.name : r.email,
+                  onRemove: widget.onRemove,
+                  child: StudentCard(
+                    name: r.name.isNotEmpty ? r.name : r.email,
+                    subtitle:
+                        '${rosterSubtitle(r.roll, r.email)}${r.late ? ' · late' : ''}',
+                    photoUrl: r.photoUrl,
+                    status: null,
+                    footer:
+                        rosterStatusFooter(r.late, r.faceFlag, isDup: true),
+                    roundTrail: rosterTickPills(r.wins, windowNos),
+                  ),
+                ),
+              ),
+            for (final r in plainEmptyRows)
+              Padding(
+                key: ValueKey<String>('absent-${r.email}'),
+                padding: const EdgeInsets.only(bottom: ProxSpacing.sm),
+                child: RemovableRosterRow(
+                  email: r.email,
+                  displayName: r.name.isNotEmpty ? r.name : r.email,
+                  onRemove: widget.onRemove,
+                  child: StudentCard(
+                    name: r.name.isNotEmpty ? r.name : r.email,
+                    subtitle:
+                        '${rosterSubtitle(r.roll, r.email)}${r.late ? ' · late' : ''}',
+                    photoUrl: r.photoUrl,
+                    status: const VerdictBadge(status: ProxStatus.absent),
+                    roundTrail: rosterTickPills(r.wins, windowNos),
+                  ),
+                ),
+              ),
+            for (final m in historyAbsent)
+              Padding(
+                key: ValueKey<String>('absent-${m.email}'),
+                padding: const EdgeInsets.only(bottom: ProxSpacing.sm),
+                child: StudentCard(
+                  name: m.name.isNotEmpty ? m.name : m.email,
+                  subtitle: rosterSubtitle(m.roll, m.email),
+                  status: const VerdictBadge(status: ProxStatus.absent),
+                  roundTrail: rosterTickPills(const {}, windowNos),
+                ),
+              ),
+          ],
       ],
     );
   }

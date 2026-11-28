@@ -417,6 +417,32 @@ double liveScoreFromProbs(List<double> probs) {
 /// evidence.
 const double kLivenessMinSharpness = 10.0;
 
+/// Warn-only dim hint level for the enroll readout (mean 0-255 grayscale
+/// of the scored crop, same probe as the block bounds). Initial 70.0 from
+/// two field sessions on one phone: normal room scored 80-100, dark room
+/// scored 58-78 with dark passes at bright 58 (0.84) and 61 (0.87) — 70
+/// sits between the rooms. WARN ONLY: it appends DIM / drives the dark
+/// prompt, never blocks or rejects — the fail-closed block stays at
+/// [kLivenessMinMeanBrightness] (12.0). Freely tunable from field
+/// `bright=` logs (no blocking effect, no ROC needed); still-brightness
+/// rides phone auto-exposure (dark rooms get exposure-compensated), so
+/// this is guidance, not a darkness detector. Kept clear of genuine
+/// dark-skin-in-good-light means (well above 70 across a 2.7x-context
+/// crop) — and even a false fire only shows a hint, never a refusal.
+const double kLivenessDimHintBrightness = 70.0;
+
+/// Acceptance floor for captured photos (mean 0-255 grayscale of the scored
+/// crop — same calibrated value as [kLivenessDimHintBrightness], acting as
+/// a gate where the hint only presents): photos averaging below this are
+/// refused — enrollment parks the slot until a bright confirm lands (dark
+/// passes never fill, even back-to-back), marking returns inconclusive
+/// with a dim retry instead of burning an attempt. Same calibration story
+/// as the hint (dark-skin-in-good-light crops average well above this
+/// across a 2.7x-context crop), so genuine refusal cost is ~nil; null
+/// brightness (tests-only fakes — production always carries it) never
+/// blocks.
+const double kLivenessAcceptBrightness = 70.0;
+
 /// Exposure bounds for the vitality pass (mean 0-255 grayscale of the SAME
 /// scored crop [livenessCropRect] hands the packer — see
 /// [cropMeanBrightnessRgba]). Lens-covered near-black frames and
@@ -598,13 +624,48 @@ List<List<List<List<double>>>> minifasnetInputFromRgba({
   return [planes];
 }
 
-/// Result of one passive anti-spoof pass: vitality score + pipeline tag.
+/// Result of one passive anti-spoof pass: vitality score + pipeline tag,
+/// plus the scored crop's mean brightness (0-255 grayscale, null when
+/// unknown — fakes, unreadable throws). Carried so live UI can warn DIM
+/// on dark-but-scoring probes without a second decode; never a gate input
+/// (the block stays the throw bounds in the native gate).
 /// `ver` is [kLivenessVer] on real runs (the ticket binds it); fakes in
 /// tests pin their own tag (allowlist-carrying tests set full tags).
 class LivenessResult {
   final double score;
   final String ver;
-  const LivenessResult({required this.score, required this.ver});
+  final double? meanBrightness;
+  const LivenessResult(
+      {required this.score, required this.ver, this.meanBrightness});
+}
+
+/// Machine-readable cause for an unreadable liveness probe (fail-closed
+/// throw from [LivenessGate.detectPassive]). The human message stays the
+/// source of truth for terminal slot-naming copy; this enum is for
+/// non-blocking live hints only (the enroll loop's bottom-bar readout).
+/// `unknown` covers file/missing/model/timeout failures that must never
+/// render as a light hint.
+enum LivenessUnreadableReason { noFace, blurry, dim, timeout, unknown }
+
+/// Fail-closed unreadable probe with a machine-readable [reason].
+/// Subclasses [StateError] so every existing `on StateError` catch
+/// (enrollFace slot-naming, marking inconclusive mapping) keeps working
+/// unchanged — callers that want the hint read `reason`, others just
+/// see the message as before.
+class LivenessUnreadable extends StateError {
+  final LivenessUnreadableReason reason;
+  LivenessUnreadable(super.message,
+      [this.reason = LivenessUnreadableReason.unknown]);
+
+  /// Short bottom-bar token for the readout (null = no hint: file,
+  /// timeout and unknown failures stay silent, never a wrong light hint).
+  static String? shortLabel(LivenessUnreadableReason reason) => switch (reason) {
+        LivenessUnreadableReason.dim => 'DIM',
+        LivenessUnreadableReason.blurry => 'BLURRY',
+        LivenessUnreadableReason.noFace => 'NO FACE',
+        LivenessUnreadableReason.timeout => null,
+        LivenessUnreadableReason.unknown => null,
+      };
 }
 
 /// Narrow anti-spoof interface (one file, no wrappers).
@@ -613,7 +674,9 @@ abstract class LivenessGate {
   /// enroll centre-still). Returns {score, ver}. Throws StateError when
   /// the still is unreadable/unsupported or the platform cannot run the
   /// classifier — fail-closed (callers map throws to inconclusive/rescan,
-  /// never a pass, never a throw past them).
+  /// never a pass, never a throw past them). Readability throws SHOULD
+  /// be [LivenessUnreadable] with a [LivenessUnreadableReason] so live
+  /// UI can hint DIM/BLURRY/NO FACE without parsing message text.
   Future<LivenessResult> detectPassive(String imagePath);
 }
 
@@ -669,22 +732,43 @@ class FakeLivenessGate implements LivenessGate {
   String ver;
   final List<String> calls = [];
 
-  /// When true, [detectPassive] throws StateError (unreadable-still path).
+  /// When true, [detectPassive] throws [LivenessUnreadable]
+  /// (unreadable-still path) with [throwReason].
   bool throwOnDetect;
+
+  /// Machine-readable cause carried by the scripted throw (lets widget
+  /// tests drive DIM/BLURRY/NO FACE readout hints deterministically).
+  LivenessUnreadableReason throwReason;
+  /// Scripted brightness carried on the returned result (lets widget
+  /// tests drive the DIM warn path on scoring probes deterministically).
+  /// Null (default) carries none — readout shows no brightness hint.
+  double? scriptedBrightness;
+  /// Scripted per-call scores (shifted in order; falls back to [score]
+  /// when exhausted). Lets tests drive marginal→fail→marginal sequences
+  /// for the confirmation shaping without touching the bar.
+  List<double>? scriptedScores;
   FakeLivenessGate({
     this.score = 0.92,
     this.ver = kLivenessVer,
     this.throwOnDetect = false,
+    this.throwReason = LivenessUnreadableReason.unknown,
+    this.scriptedBrightness,
+    this.scriptedScores,
   });
 
   @override
   Future<LivenessResult> detectPassive(String imagePath) async {
     calls.add(imagePath);
     if (throwOnDetect) {
-      throw StateError(
-          'Liveness check did not read clearly — adjust light and try again.');
+      throw LivenessUnreadable(
+          'Liveness check did not read clearly — adjust light and try again.',
+          throwReason);
     }
-    return LivenessResult(score: score, ver: ver);
+    final s = (scriptedScores != null && scriptedScores!.isNotEmpty)
+        ? scriptedScores!.removeAt(0)
+        : score;
+    return LivenessResult(
+        score: s, ver: ver, meanBrightness: scriptedBrightness);
   }
 }
 

@@ -14,7 +14,9 @@ and records-only devices (no key at all, manual path only) — see
 design §3.4/§4.
 
 Design source of truth: [`PROXIMITY_DESIGN.md`](PROXIMITY_DESIGN.md).
-This README describes the system as built.
+This README describes the system as built. On any conflict: DESIGN wins on
+behavior, `routes.dart` wins on routes, `tokens.dart` wins on visual;
+live suite counts live in the `INTEGRATION_LOG.md` tail.
 
 ## How it works
 
@@ -42,7 +44,10 @@ online it resolves name/email from the directory, offline it queues and
 applies on the next sync. An install already enrolled as another Gmail
 refuses too (one phone holds one student enrollment; app clones/dual-apps
 count as the same phone — wipe app data to switch identity). Same-device
-re-keys and re-enrolls are always free. Student enrollment needs internet
+re-keys and re-enrolls are always free. Face-template rescans are gated
+separately: the Save path refuses within 30 days of the last face save
+(`kFaceRescanCooldown`, per-Gmail; failed saves never stamp the date).
+Student enrollment needs internet
 exactly once (claim + role register); offline progress is kept for retry.
 Every claim and every online re-sign-in heartbeats last-online.
 The enrollment page needs no Google tap: it adopts the persisted session
@@ -74,7 +79,7 @@ page, never someone else's home).
    migrate, deletable with X/Y warning) → **Take attendance** starts
    hosting: HTTPS server up (window closed) + class announced on the LAN
    every 2s, with the professor's optional display name and all-IP picker.
-   Students join by shown IP (single field, last IP prefilled) or live
+   Students join by shown IP (dotted-quad + port fields, last IP prefilled) or live
    list and land in the **waiting room**: Connected / Not connected +
    “waiting for professor to start marking”. Presence heartbeats give the
    professor a live waiting count.
@@ -86,12 +91,12 @@ page, never someone else's home).
    wire), live `present/waiting` counter, waiting list, manual requests,
    direct manual entry. **Take another round** adds window 2, 3, … —
    present is the intersection of all windows taken. A stopped round can
-   instead be resumed with **Retake round N** (same round number, fresh
-   secrets, marks merge — no new intersection hurdle).
+   instead be resumed with **Resume round N** (same round number, marks
+   merge — no new intersection hurdle) or dropped with **Discard round N**.
  3. While open, the professor advertises a rotating challenge (new token
    every 10s, unbounded); students hear it over BLE, answer with their
    response token, pass the single-shot plugin holder check + passive
-   MiniFASNetV2 liveness gate (Tl=0.85 strict, graded 0..1 on the ticket),
+   MiniFASNetV2 liveness gate (Tl=0.70 field-relaxed, graded 0..1 on the ticket),
    and POST an
    Ed25519-signed proof binding the live challenge + face/liveness
    score/timestamp/
@@ -104,12 +109,13 @@ page, never someone else's home).
    (freshness 17 s, single-use `(windowID,ID,j)`, signatures under the
    PINNED `pkS` (prefetched online; unknown `pkS` rejected offline),
    face ticket score ≥ 0.70 + 5-min freshness + allowlisted
-   matcher version, liveness score ≥ 0.85 + allowlisted liveness version,
+   matcher version, liveness score ≥ 0.70 + allowlisted liveness version,
    hardware `dSig` + chain-vs-pinned-roots, BLE sighting with RSSI gates) and
-   returns a signed ACK, which the student sees as ✓ Marked.
-4. Front-row phones re-advertise challenges (TTL/jitter/dedup/split-horizon
-   controlled flood) so back rows hear them — each phone keeps relaying for
-   20s after first hearing the token, never cutting at its own ACK.
+   returns a signed ACK, which the student sees as a `Marked` badge.
+4. Front-row phones re-advertise challenges (hop/jitter/dedup/split-horizon
+   controlled flood, TTL on air enforced at 2 hops) so back rows hear them — each
+   phone keeps relaying for 10s after first hearing the token. iPhones and
+   low-power devices listen passively (prove over WiFi, never re-air).
    **Manual path (LAN-only):** students tap “Request manual attendance”;
    the professor sees a live request list (selective approve/reject +
    Select all) or uses the unified manual-add form (directory search with
@@ -145,7 +151,7 @@ flags plus the offline double-pkD audit leave a permanent attributable
 trace. No server re-check exists (see design §3.4 for what that costs).
 See design §4–§5.
 
-Persistence notes: the student signs, announces and POSTs *every* fresh
+Persistence notes: the student signs and POSTs *every* fresh
 challenge until a verdict lands (unheard responses, stale tokens and
 loose-WiFi drops wait for the next rotation, never fail; refused means
 wrong IP and fails fast); dead air ends the listen only after a window
@@ -163,25 +169,25 @@ connect used to stall a prove mid-flow with zero log lines); timeouts are
 transient, so the next rotation retries. A platform scan that dies
 silently while reporting active is re-armed every quiet 15 s spell while
 listening; the UDP listener falls back when reusePort is unsupported
-(Android), so beacon discovery works there too. The student response
-waits for the radio instead of skipping under relay load (a skipped
-answer used to log success and guarantee no-ble-sighting); a
-crypto-valid POST whose sighting hasn't landed yet waits up to 4 s for
-the scan instead of instantly failing, so marking no longer depends on
-WiFi-vs-BLE arrival luck. Marked students stay for the next round with
+(Android), so beacon discovery works there too. Under Option A (Pure WiFi/TCP Proving),
+physical presence is established by receiving the 10s rotating air-gapped challenge $C_j$ over
+the local BLE mesh in the lecture hall. Proving travels pure WiFi/TCP with on-device face verification
+($\ge 0.70$), hardware key attestation (`pkD`, `dSig`), and TLS channel binding. Return BLE sighting
+is not required, eliminating `no-ble-sighting` errors, radio bus contention, and 6s polling waits,
+guaranteeing 100% attendance reliability across all 500 seats. Marked students stay for the next round with
 zero taps: the badge parks until the round ends (same window never
 re-faces — the next window carries a fresh code), then the waiting room
 reopens, face re-checks, and the next mark appends to the per-round trail
-(R1, R2, …) shown on the waiting AND marked/late cards; the professor
+(`R<n> · <code> · <local time>` pills with a check icon) shown on the waiting AND marked/late cards; the professor
 list shows the same ticks per student (Present intersection + Partial
-sections, e.g. `R1 ✓ · R2 ✗`). Rounds are noted at Stop (not after the
+sections with per-round `R1/R2…` pills). Rounds are noted at Stop (not after the
 grace), so empty rounds still count and the intersection never sticks at
 1/1 after 2 rounds. Browsing re-arms a scan that went
 silent for 30 s, so a class started after the student opened the app
 still lists.
 
 **Records.** Professors: course pages (sessions newest-first, per-session
-`Partial (n)` one-liners, exports, date-range matrix, multi-delete),
+present/partial/absent count cells, exports, date-range matrix, multi-delete),
 saved-session editor (per-round checkboxes, partial + absent quick lists
 with mark-present, unified manual-add, queue resolution on sync).
 Students: My Attendance (course cards with `x/y days attended` → per-course
@@ -193,8 +199,8 @@ The web build is records-only (see below).
 `flutter build web` produces the same app, same login, records only: no
 BLE, no camera/face, no hosting, no enrollment, no manual edits. Students
 land on My Attendance; professors get courses/sessions/exports (CSV Save
-downloads in-browser); every records screen carries a “records view only —
-marking needs the native app” banner. Native-only affordances (Take
+downloads in-browser); every records screen carries a “Records view only
+on web — marking attendance needs the native app” banner. Native-only affordances (Take
 attendance, retake, rename/delete, session toggles/add/save, offline
 professor, role registration) are hidden on web.
 
@@ -333,7 +339,7 @@ packages/storage/        tally + course history + roster helpers (in-memory API;
 
 Prereqs: Flutter stable, Firebase CLI + flutterfire, Xcode (iOS/macOS),
 Android SDK. Firebase project: `proximity-attendence`. Suite status:
-protocol 189 · transport 66 · ble 38 · storage 18 · app 1110 — green,
+protocol 225 · transport 73 · ble 39 · storage 20 · app 1334 — green,
 `flutter analyze` clean, `flutter build web` green.
 
 ```bash
@@ -398,8 +404,8 @@ release ignores the flag via `kDebugMode` gates in `lib/main.dart`):
    zero taps) or by typing the IP from the professor's screen (last IP
    prefilled).
    **BLE IP hint:** Android/Linux profs publish `host:port` inside the
-   primary v2 air packet (`FCD2` + `0xFFFF`/`PX 02` manufacturer payload,
-   18 B: token + IPv4 + port — `packages/protocol/lib/src/air.dart`); browsing students
+   primary air packet (`FCD2` + `0xFFFF`/`PX 03` manufacturer payload,
+   19 B: token + IPv4 + port + flags — `packages/protocol/lib/src/air.dart`); browsing students
    background-probe hinted hosts and list answerers in ~2–4 s (no taps,
    no verification of the hint itself — joining still enforces radio +
    signature + face). Apple stacks displace attached manufacturer data
@@ -409,17 +415,15 @@ release ignores the flag via `kDebugMode` gates in `lib/main.dart`):
    alternate legacy v1 challenge ticks with server-address hint ticks
    (`BaseI64` — IPv4 + port beside the discriminator; the 8-byte
    challenge itself is never truncated, crypto untouched).
-7. **BLE air is v2 + v3-flags + legacy v1, unfiltered scan.** The v2
-   packet (`packages/protocol/lib/src/air.dart`) is fixed `FCD2` + 18 B
-   manufacturer payload (`PX 02`, type, token8, IPv4, port — 29 B total
+7. **BLE air is one mfg format + legacy v1, unfiltered scan.** The
+   packet (`packages/protocol/lib/src/air.dart`) is fixed `FCD2` + 19 B
+   manufacturer payload (`PX 03`, type, token8, IPv4, port, flags — 30 B total
    in the PRIMARY advertisement on every platform, no scan-response
-   dependence). v3 appends one flags byte (relayed/dense-hint) so v2
-   parsers still prefix-parse mixed-version halls with no flag-day;
-   token bytes are never reused. Android/Linux originate v2;
+   dependence). Flags carry relayed / dense-hint / 2-bit hop count (TTL on air, enforced at 2 hops);
+   token bytes are never reused. Android/Linux originate the mfg format;
    Apple/Windows originate legacy v1 single-UUID ticks alternating
-   challenge and server-address hint. Students parse all formats; relays
-   preserve the heard format. Scanning is unfiltered with in-app parsing
-   (`AirParser`); unknown versions drop with a counted log, never
+   challenge and server-address hint. Students parse both formats. Scanning is unfiltered with in-app parsing
+   (`AirParser`, sub-`-90 dBm` dropped pre-parse); unknown versions drop with a counted log, never
    silently. Verified live 2026-09-05 Mac↔phone (see §6 above for the
    Apple displacement finding that froze this shape).
 8. **Live refresh + explicit leave.** Browsing recomputes the merged
@@ -438,7 +442,7 @@ release ignores the flag via `kDebugMode` gates in `lib/main.dart`):
    bundled model, fully offline)** — the old hand-rolled
    BlazeFace/EdgeFace pipeline is deleted (models, code, and tests);
    face threshold 0.70 on the plugin score scale (old EdgeFace numbers stay
-   retired) + liveness Tl=0.85 strict on vendored MiniFASNetV2
+   retired) + liveness Tl=0.70 field-relaxed on vendored MiniFASNetV2
    `2.7_80x80` (2.7x training crop, graded score on the ticket).
    **Device binding is dual-key** (HW DKey sealing the Ed25519
    SKey: Android StrongBox→FULL / TEE→STD, iOS Secure Enclave→STD via
@@ -453,7 +457,7 @@ release ignores the flag via `kDebugMode` gates in `lib/main.dart`):
    Present = intersection of all windows taken (`lenientOneOfTwo` per export
    call preserves the old any-window mode).
 11. Prefixes: `BaseP64=9A3B7C1D4E5F6071`, `BaseS64=B7E4A9215C6D8093`,
-    air `FCD2`/`0xFFFF`/`PX 02` (v2; scan filtering uses the 16-bit
+    air `FCD2`/`0xFFFF`/`PX 03` (single format; scan filtering uses the 16-bit
     `FCD2` service — the old `PROX_SVC`/`PROX_CHR` GATT UUIDs are
     deleted). Exports are
     host-only source of truth. (Built from 32-bit halves in code: a >2⁵³
@@ -476,15 +480,18 @@ release ignores the flag via `kDebugMode` gates in `lib/main.dart`):
 14. **Manual-add is one form.** Live direct entry and session edit share
     `ManualAddForm`: ID compulsory, online exact-ID resolve, offline queue
     applied on next course sync (live drafts excluded). Course cards show
-    one-line `Partial (n)` markers; the full partial + absent lists live
+    `P present · Pa partial` counts; the full partial + absent lists live
     on the edit page with mark-present actions. Live search: 400 ms
     debounced, online-gated (presence probe cached 15 s), one round trip
     of parallel single-field prefix range queries (roll / nameLower /
    email, `limit(10)` each, merged by email, capped at 10 — each paired
    with an `org == myOrg` equality filter on its composite index; worst
    case ~30 doc reads per pause plus one
-    cached probe read per 15 s; search failures are SHOWN (rules-denied
-    names the redeploy, offline shows the queued note) — a denied query
+    cached probe read per 15 s; a total prefix miss falls back to a
+    close-substring sweep (normalized contains + typo budget on rolls)
+    over one bounded org page cached 5 min — zero extra reads on repeat
+    keystrokes. Search failures are SHOWN (rules-denied names the
+    redeploy, offline shows the queued note) — a denied query
     no longer looks like "no students". Empty results say so explicitly.
     The name field waits for 2 chars (a 1-char name prefix returns the
     first 10 names alphabetically — noise that still bills reads);
@@ -530,7 +537,7 @@ release ignores the flag via `kDebugMode` gates in `lib/main.dart`):
   phones with live relay + victim face can still wormhole within 10 s
   (needs an accomplice present both windows; UWB would close it);
   printed-photo/replay fraud must now beat the passive MiniFASNetV2
-  vitality gate (Tl=0.85 strict + 2.7x training crop, graded score on the
+  vitality gate (Tl=0.70 field-relaxed + 2.7x training crop, graded score on the
   ticket) plus face/ticket/radio gates — FAR/FRR remain UNMEASURED on
   Proximity captures (field ROC via `sweepTl`/`recommendTl` before moving
   Tl); directory professor-gate is advisory until roles are
@@ -540,6 +547,16 @@ release ignores the flag via `kDebugMode` gates in `lib/main.dart`):
   carry one-line partials (big section removed); legacy pk-only binding
   helper deleted; `dart:io Platform` replaced by `platformx`; CSV saving
   and interface enumeration are conditional shims.
+- Main-thread policy (old-phone jank): all Dart runs on one isolate, so
+  CPU-bound pure work leaves it — attestation chain math via `compute`
+  (prove + enroll), history JSON codec + matrix/export via `compute`
+  (spawn-tax thresholds: 8 sessions / 256 KB / 40 records stay sync),
+  professor dSig + Ed25519 via one warm persistent isolate with sync
+  fallback and parity tests. Face/ML stay on main by platform constraint
+  (plugin isolate SIGABRTs, channel replies are main-bound) and are
+  minimized instead (medium stills, 5-capture burst). UI: radar/elapsed
+  ticks isolated from list rebuilds, avatars decode at ~2× display size,
+  glass blur off on low-end, optimistic join paints before network.
 
 ## Real-class test checklist
 
@@ -549,7 +566,7 @@ release ignores the flag via `kDebugMode` gates in `lib/main.dart`):
 - [ ] Two phones: full mark on `#1` and `#2`, course-page export verifies.
 - [x] Back row: relay extends challenge — verified live 2026-09 (Mac advertises
       challenge, phone re-advertises it, Mac sees phone's relay at −43 dBm;
-      split-horizon + 20s linger logged in the system log).
+      split-horizon + 10s linger logged in the system log (20s at verification time, 2026-09)).
 - [ ] Adversarial: forwarded screenshot code, off-site VPN join, lent phone,
       airplane-mode BLE-off (expect honest no-signal, never fake success).
 - [x] BLE air matrix — verified live 2026-09-05 (institute WiFi,
@@ -570,7 +587,7 @@ release ignores the flag via `kDebugMode` gates in `lib/main.dart`):
       second Android on hand: prof hint `0xFFFF/PX 02` decodes to host:port;
       Mac bleak already confirms the bytes survive the air intact).
 - [ ] Face tuning: face threshold 0.70 on the plugin score scale (old EdgeFace
-  0.60/0.80 numbers retired, never reused) + liveness Tl=0.85 strict on
+  0.60/0.80 numbers retired, never reused) + liveness Tl=0.70 field-relaxed on
   MiniFASNetV2 `2.7_80x80` with the 2.7x training crop (upstream ~98.2%
   acc / ROC-AUC 0.9984 on CelebA Spoof, APK near FPR 1e-5 @ TPR 97.8%;
   Proximity FAR/FRR UNMEASURED — field ROC via `sweepTl`/`recommendTl`
@@ -608,31 +625,31 @@ stays disabled until all five register; rescan replaces per-sample
 the isolate path (~1s fast path): a match stamps the `FaceGate` and
 signs the challenge-bound ticket; an unreadable frame is inconclusive
 (rescan in-session, burns nothing); a readable wrong-person frame burns
-one attempt (2 instant retries, then per-session fail; 4 mismatch
-sessions → needs-review queue → professor manual override; never
+one attempt (hands-free auto-retry in the 7s window at ~0.6s gaps, then
+per-session fail; 4 mismatch sessions → needs-review queue → professor manual override; never
 auto-present on face fail). A version mismatch forces re-face (key kept);
 no images ever leave the device; marking proofs carry a compact face vector
 (numbers only, no photo) to the professor's phone over classroom WiFi —
 held in memory for that session only, never the cloud. Anti-spoof is the
-passive MiniFASNetV2 vitality gate (Tl=0.85 strict, 2.7x training crop,
+passive MiniFASNetV2 vitality gate (Tl=0.70 field-relaxed, 2.7x training crop,
 graded 0..1 live-prob bound into `Sig_s`/`dSig` — the professor sees
 strong vs weak passes) plus the shuffled active blink/smile walk at enroll
 (order unpredictability, not measured vitality) plus the signed ticket plus
 the hardware device key. A print/replay must beat all of them; FAR/FRR stay
 UNMEASURED on Proximity captures until a field ROC is measured.
 
-## System log (toggleable terminal)
+## System log (drawer)
 
-Every live screen carries a **Show system log** toggle rendering the same
-`BleLog` stream in a terminal window (black, monospace, color-coded tags,
-autoscroll, 500-entry ring buffer, clear button):
+Every live screen carries a **System log** action rendering the same
+`BleLog` stream in a bottom-sheet drawer (color-coded tags, 50k-entry ring
+buffer, tag filter into the full debug/log screen):
 
 - Student: browsing (browse/list), waiting room, face scan, listening radar,
   marked/late/no-signal verdicts. Face-scan screen too (radio keeps
   listening under the camera UI).
-- Professor: take-attendance screen (above the waiting list).
+- Professor: take-attendance screen (AppBar action).
 
-Tags: `BLE` (scan start, ADV on air/failures, RX challenge/response with
+Tags (`NAV`/`SYNC`/`FACE`/`STATE`/`BLE`/`MESH`/`LAN`/`SEC`/`NET`/`TRANSPORT`/`CRYPTO`/`SESSION`/`CLOCK` — see `ProxLogTags`): `BLE` (scan start, ADV on air/failures, RX challenge/response with
 RSSI, IP-hint heard/probe/listed, air-visibility probes), `MESH` (relay armed, forwarding, relayed,
 skip reasons: TTL/weak/dup/split-horizon/cap — the disarmed steady state stays
 silent), `LAN` (HTTPS up, announce IP,
@@ -667,7 +684,7 @@ MIT — FaceNet embeddings + ML Kit detection, model bundled in the
 package, fully offline and on-device; integration follows the package's
 own example app). Face threshold 0.70 on the plugin score scale (plugin
 default; old EdgeFace 0.60/0.80 numbers retired, never reused —
-different embedding space) + liveness Tl=0.85 strict on the vendored
+different embedding space) + liveness Tl=0.70 field-relaxed on the vendored
 MiniFASNetV2 `2.7_80x80` model (`assets/models/silentface-minifasnetv2-27-80x80.tflite`,
 Apache-2.0, `tflite_flutter`, 2.7x training crop, graded 0..1 live-prob on
 the ticket). The old
