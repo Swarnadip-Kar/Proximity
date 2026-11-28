@@ -12,6 +12,7 @@
 // info dumps). Behavior is unchanged from the pre-split screen; only the
 // rendering moved.
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -111,6 +112,8 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
   String wrongMyOrg = '';
   String joinError = '';
   String _typedHostPort = '';
+  bool _experimentalMode = false;
+  FaceCheckResult? _experimentalFaceCheck;
   String _fieldInitial = '';
   final _listener = ClassListener();
   List<LiveClass> _live = [];
@@ -676,6 +679,8 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
   /// room, never a face re-scan on an ended class.
   void _toBrowsing(String notice) {
     if (!mounted) return;
+    _experimentalMode = false;
+    _experimentalFaceCheck = null;
     _dropInnerBackEntry();
     _stopRoomTimers();
     _waitingTarget = null;
@@ -1029,7 +1034,9 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached;
     if (backgrounded &&
-        (phase == StudentPhase.listening || phase == StudentPhase.faceCheck)) {
+        (phase == StudentPhase.listening ||
+            phase == StudentPhase.faceCheck ||
+            phase == StudentPhase.experimentalToken)) {
       _runId++;
       BleLog.log(ProxLogTags.state, 'backgrounded during $phase → paused');
       if (mounted) setState(() => phase = StudentPhase.paused);
@@ -1065,6 +1072,7 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
   }
 
   Future<void> _join() async {
+    _experimentalMode = false;
     final target = _parseTarget();
     if (target == null) {
       setState(() => joinError = 'Enter the professor IP shown in class.');
@@ -1077,6 +1085,19 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
           .read(deviceStoreProvider)
           .writeLastHost('${target.host}:${target.port}');
     } catch (_) {}
+    _roundMarks.clear();
+    await _enterWaitingRoom(target);
+  }
+
+  Future<void> _beginExperimentalJoin(String host, int port) async {
+    final target = ClassBeacon(
+      classLabel: 'Class at $host',
+      host: host,
+      port: port,
+      rssiDbm: 0,
+      displayCode: '···',
+    );
+    _experimentalMode = true;
     _roundMarks.clear();
     await _enterWaitingRoom(target);
   }
@@ -1785,9 +1806,18 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
     }
     switch (res.match) {
       case FaceMatch.pass:
-        BleLog.log(ProxLogTags.face, 'face pass — continuing to proving');
+        BleLog.log(ProxLogTags.face, _experimentalMode
+            ? 'face pass — experimental challenge entry'
+            : 'face pass — continuing to proving');
         if (!mounted) return;
-        setState(() => faceNotice = '');
+        setState(() {
+          faceNotice = '';
+          if (_experimentalMode) {
+            _experimentalFaceCheck = res;
+            phase = StudentPhase.experimentalToken;
+          }
+        });
+        if (_experimentalMode) return;
         // C5: holder evidence travels as the check object, never raw
         // doubles — the SK-use gate was stamped ONLY by the [checkFace]
         // above, and the listen binds this object's scores.
@@ -2011,7 +2041,8 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
   /// from [StudentDriver.checkFace], never raw doubles. Real driver binds
   /// the object's scores; other drivers (fake/tests) keep the raw shape.
   Future<void> _listenWithCheck(ClassBeacon target, LinkedIdentity linked,
-      FaceCheckResult faceCheck) async {
+      FaceCheckResult faceCheck,
+      {Uint8List? manualChallenge}) async {
     final driver = ref.read(studentDriverProvider);
     if (driver is RealStudentDriver) {
       await _listenVia(
@@ -2021,6 +2052,7 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
           target: target,
           identity: startLinked,
           faceCheck: faceCheck,
+          manualChallenge: manualChallenge,
           onStatus: onStatus,
         ),
       );
@@ -2030,7 +2062,8 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
         faceValidAtMs: faceCheck.faceValidAtMs,
         verifierVer: faceCheck.verifierVer,
         livenessScore: faceCheck.livenessScore,
-        livenessVer: faceCheck.livenessVer);
+        livenessVer: faceCheck.livenessVer,
+        manualChallenge: manualChallenge);
   }
 
   Future<void> _listen(ClassBeacon target, LinkedIdentity linked,
@@ -2038,7 +2071,8 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
       {int faceValidAtMs = 0,
       String verifierVer = '',
       double? livenessScore,
-      String? livenessVer}) async {
+      String? livenessVer,
+      Uint8List? manualChallenge}) async {
     final driver = ref.read(studentDriverProvider);
     await _listenVia(
       target,
@@ -2051,9 +2085,24 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
         verifierVer: verifierVer,
         livenessScore: livenessScore,
         livenessVer: livenessVer,
+        manualChallenge: manualChallenge,
         onStatus: onStatus,
       ),
     );
+  }
+
+  Future<void> _submitExperimentalToken(String token) async {
+    final target = _waitingTarget;
+    final linked = _readLinked();
+    final faceCheck = _experimentalFaceCheck;
+    if (target == null || linked == null || faceCheck == null) return;
+    final challenge = Uint8List.fromList([
+      for (var i = 0; i < token.length; i += 2)
+        int.parse(token.substring(i, i + 2), radix: 16),
+    ]);
+    _experimentalFaceCheck = null;
+    await _listenWithCheck(target, linked, faceCheck,
+        manualChallenge: challenge);
   }
 
   /// Shared listen body: run/entry guards, listening UI, receipt routing.
@@ -2349,6 +2398,8 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
   /// drops. Used by Cancel/Back actions and the back-entry handler (same
   /// teardown everywhere).
   void _cancelToBrowsing() {
+    _experimentalMode = false;
+    _experimentalFaceCheck = null;
     _dropInnerBackEntry();
     _runId++;
     _stopRoomTimers();
@@ -2402,6 +2453,7 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
         }
       },
       onJoin: _join,
+      onExperimentalJoin: _beginExperimentalJoin,
       joinError: joinError,
       live: _live,
       broadcastBlocked: _broadcastBlocked,
@@ -2410,6 +2462,8 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
       profVerifyByHost: Map.of(_profVerifyByHost),
       windowNoByHost: Map.of(_windowNoByHost),
       onTapLive: (c) {
+        _experimentalMode = false;
+        _experimentalFaceCheck = null;
         BleLog.log(ProxLogTags.nav, 'live tile ${c.last.classLabel} tapped');
         final target = ClassBeacon(
           classLabel: c.last.classLabel,
@@ -2537,6 +2591,10 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
               // away (button appears only with a failure notice).
               onRequestManual: _requestManual,
             ),
+          StudentPhase.experimentalToken => _ExperimentalTokenEntry(
+              onSubmit: _submitExperimentalToken,
+              onCancel: _cancelToBrowsing,
+            ),
           StudentPhase.listening => ProvingView(
               status: listenStatus,
               driftBanner: _driftBanner(),
@@ -2583,4 +2641,76 @@ class _StudentHomeScreenState extends ConsumerState<StudentHomeScreen>
       ),
     );
   }
+}
+
+class _ExperimentalTokenEntry extends StatefulWidget {
+  final ValueChanged<String> onSubmit;
+  final VoidCallback onCancel;
+
+  const _ExperimentalTokenEntry({
+    required this.onSubmit,
+    required this.onCancel,
+  });
+
+  @override
+  State<_ExperimentalTokenEntry> createState() =>
+      _ExperimentalTokenEntryState();
+}
+
+class _ExperimentalTokenEntryState extends State<_ExperimentalTokenEntry> {
+  final _controller = TextEditingController();
+  String _error = '';
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.all(ProxSpacing.screenMargin),
+        child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+          const Icon(Icons.science_outlined, size: 40),
+          const SizedBox(height: ProxSpacing.md),
+          Text(
+            'Face verified',
+            style: ProxType.title(
+              color: ProximityColors.of(context).contentPrimary,
+            ),
+          ),
+          const SizedBox(height: ProxSpacing.xs),
+          Text(
+            'Enter the professor’s current BLE challenge as 16 hexadecimal characters. The app will use it in the usual face-bound proof.',
+            textAlign: TextAlign.center,
+            style: ProxType.body(
+              color: ProximityColors.of(context).contentSecondary,
+            ),
+          ),
+          const SizedBox(height: ProxSpacing.md),
+          TextField(
+            controller: _controller,
+            decoration: InputDecoration(
+              labelText: 'BLE challenge (16 hex characters)',
+              errorText: _error.isEmpty ? null : _error,
+            ),
+          ),
+          const SizedBox(height: ProxSpacing.md),
+          FilledButton(
+            onPressed: () {
+              final token = _controller.text.trim().replaceAll(
+                    RegExp(r'\s+'),
+                    '',
+                  );
+              if (!RegExp(r'^[0-9a-fA-F]{16}$').hasMatch(token)) {
+                setState(() => _error = 'Enter exactly 16 hexadecimal characters.');
+                return;
+              }
+              widget.onSubmit(token);
+            },
+            child: const Text('Continue with proof'),
+          ),
+          TextButton(onPressed: widget.onCancel, child: const Text('Cancel')),
+        ]),
+      );
 }

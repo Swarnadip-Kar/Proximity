@@ -253,6 +253,7 @@ abstract class StudentDriver {
     String? livenessVer,
     String? integrityFlag,
     String? integrityHash,
+    Uint8List? manualChallenge,
   });
 
   /// Waiting-room LAN probe: reachable + windowOpen without radio.
@@ -753,6 +754,7 @@ class RealStudentDriver implements StudentDriver {  final DeviceStore _store;
     String? livenessVer,
     String? integrityFlag,
     String? integrityHash,
+    Uint8List? manualChallenge,
   }) async {
     // L1 domain gate: records-only devices never listen-and-prove —
     // guidance, nothing signed.
@@ -799,7 +801,8 @@ class RealStudentDriver implements StudentDriver {  final DeviceStore _store;
           livenessScore: live.score,
           livenessVer: live.ver,
           integrityFlag: integ.flag,
-          integrityHash: integ.hash);
+          integrityHash: integ.hash,
+          manualChallenge: manualChallenge);
     } finally {
       _listening = false;
     }
@@ -817,6 +820,7 @@ class RealStudentDriver implements StudentDriver {  final DeviceStore _store;
     required void Function(ListenStatus s) onStatus,
     String? integrityFlag,
     String? integrityHash,
+    Uint8List? manualChallenge,
   }) async {
     try {
       requireMobileFace();
@@ -853,7 +857,8 @@ class RealStudentDriver implements StudentDriver {  final DeviceStore _store;
           livenessVer: faceCheck.livenessVer,
           integrityFlag: integ.flag,
           integrityHash: integ.hash,
-          faceCheck: faceCheck);
+          faceCheck: faceCheck,
+          manualChallenge: manualChallenge);
     } finally {
       _listening = false;
     }
@@ -893,6 +898,7 @@ class RealStudentDriver implements StudentDriver {  final DeviceStore _store;
     String livenessVer = '',
     String integrityFlag = '',
     String integrityHash = '',
+    Uint8List? manualChallenge,
     // C5: holder evidence as a check object, not a raw double. The
     // deprecated raw-score overload (public listenAndProve, unchanged so
     // outside callers still compile) maps here with null and defaults to
@@ -953,6 +959,8 @@ class RealStudentDriver implements StudentDriver {  final DeviceStore _store;
     BleLog.log('MESH', 'mesh on (front-row relay armed)');
     BleLog.log('BLE', 'listening until marked (no round clock)…');
     Uint8List? lastTried;
+    var pendingManualChallenge = manualChallenge;
+    final manualOnly = manualChallenge != null;
     DateTime? firstHeardAt;
     // Consecutive attempts that never verified against the professor
     // (stale tokens or a fake): a live round verifies within a couple of
@@ -960,7 +968,8 @@ class RealStudentDriver implements StudentDriver {  final DeviceStore _store;
     var spookStreak = 0;
     while (true) {
       onStatus(ListenStatus.waiting);
-      final cj = await _waitNewChallenge(lastTried);
+      final cj = pendingManualChallenge ?? await _waitNewChallenge(lastTried);
+      pendingManualChallenge = null;
       if (cj == null) {
         // Dead air: is the round still open or did it end? One cheap
         // gated unicast probe decides — no guessing, no countdown.
@@ -1004,6 +1013,13 @@ class RealStudentDriver implements StudentDriver {  final DeviceStore _store;
           onStatus: onStatus,
         );
       } on _TryNext catch (t) {
+        if (manualOnly) {
+          BleLog.log('NET', 'manual challenge rejected: ${t.why}');
+          return MarkedReceipt(
+              detail:
+                  'The entered BLE challenge could not be proved (${t.why}). Enter the current challenge and try again.',
+              result: StudentResult.error);
+        }
         if (t.suspicious) {
           spookStreak++;
           if (spookStreak >= 6) {
@@ -1017,6 +1033,12 @@ class RealStudentDriver implements StudentDriver {  final DeviceStore _store;
         }
         BleLog.log('NET', '${t.why} — next signal…');
       } catch (e) {
+        if (manualOnly) {
+          BleLog.log('NET', 'manual challenge prove failed: $e');
+          return MarkedReceipt(
+              detail: 'Could not prove with the entered challenge: $e',
+              result: StudentResult.error);
+        }
         // Loose WiFi (dropped POST, timeout, reset): the server answered
         // before, so hold on and prove the next token. Refused means
         // wrong IP / dead server and fails fast; anything else is a real
@@ -1758,6 +1780,7 @@ class FakeStudentDriver implements StudentDriver {
     // sec-gates): the fake confirms without inspecting the verdict.
     String? integrityFlag,
     String? integrityHash,
+    Uint8List? manualChallenge,
   }) async {
     onStatus(ListenStatus.confirming);
     return MarkedReceipt(detail: ackDetail, result: StudentResult.marked);

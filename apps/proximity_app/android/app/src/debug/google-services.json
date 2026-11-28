@@ -1,0 +1,62 @@
+{
+  "project_info": {
+    "project_number": "355638335271",
+    "project_id": "proximity-attendence",
+    "storage_bucket": "proximity-attendence.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:355638335271:android:23a2e7c8dd958e36d0fb02",
+        "android_client_info": {
+          "package_name": "org.iitbhilai.proximity.test"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "355638335271-im3db3lnocimghunht2rp8ps01gigrv6.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "org.iitbhilai.proximity.test",
+            "certificate_hash": "79473a08b33d54d78e4856fb8c300b0d312ddf3d"
+          }
+        },
+        {
+          "client_id": "355638335271-jip25vubc4v6jq70o3ca34hg7nn787kq.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "org.iitbhilai.proximity.test",
+            "certificate_hash": "8286f07a6cdbfa6b64c3772e8b84c6ed06dbd67a"
+          }
+        },
+        {
+          "client_id": "355638335271-dajvagngvhrgn6c7i3lfiqntbosa024v.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDD9p7bO5rGzEyH6n2RRZBrMy0G67rMcrk"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "355638335271-dajvagngvhrgn6c7i3lfiqntbosa024v.apps.googleusercontent.com",
+              "client_type": 3
+            },
+            {
+              "client_id": "355638335271-2qeu0tlr8qctga1rdbnej4s62alk3mqd.apps.googleusercontent.com",
+              "client_type": 2,
+              "ios_info": {
+                "bundle_id": "org.iitbhilai.proximity"
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

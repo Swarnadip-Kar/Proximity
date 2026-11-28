@@ -68,6 +68,7 @@ class BrowseClassesView extends StatefulWidget {
   final String ipInitial;
   final ValueChanged<String?> onIpChanged;
   final VoidCallback onJoin;
+  final void Function(String host, int port) onExperimentalJoin;
   final String joinError;
   final List<LiveClass> live;
   final ValueChanged<LiveClass> onTapLive;
@@ -104,6 +105,7 @@ class BrowseClassesView extends StatefulWidget {
     required this.ipInitial,
     required this.onIpChanged,
     required this.onJoin,
+    required this.onExperimentalJoin,
     required this.joinError,
     required this.live,
     required this.onTapLive,
@@ -172,6 +174,47 @@ class _BrowseClassesViewState extends State<BrowseClassesView> {
         },
         joinError: '',
       );
+
+  Future<void> _showExperimentDialog() async {
+    final host = TextEditingController();
+    final port = TextEditingController(text: '8443');
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Experimental attendance'),
+        content: Column(mainAxisSize: MainAxisSize.min, children: [
+          TextField(
+            controller: host,
+            decoration: const InputDecoration(labelText: 'Professor IP'),
+          ),
+          TextField(
+            controller: port,
+            keyboardType: TextInputType.number,
+            decoration: const InputDecoration(labelText: 'Port'),
+          ),
+        ]),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () {
+              final p = int.tryParse(port.text.trim());
+              if (host.text.trim().isEmpty || p == null || p < 1 || p > 65535) {
+                return;
+              }
+              Navigator.pop(dialogContext);
+              widget.onExperimentalJoin(host.text.trim(), p);
+            },
+            child: const Text('Join'),
+          ),
+        ],
+      ),
+    );
+    host.dispose();
+    port.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -345,6 +388,16 @@ class _BrowseClassesViewState extends State<BrowseClassesView> {
                 label: 'Enter IP manually',
                 sheetTitle: 'Enter IP manually',
                 sheetBuilder: _ipSheet,
+              ),
+            ),
+          )),
+          _slim(Padding(
+            padding: const EdgeInsets.only(top: ProxSpacing.xs),
+            child: Center(
+              child: TextButton.icon(
+                onPressed: _showExperimentDialog,
+                icon: const Icon(Icons.science_outlined),
+                label: const Text('Experimental: IP + manual BLE challenge'),
               ),
             ),
           )),

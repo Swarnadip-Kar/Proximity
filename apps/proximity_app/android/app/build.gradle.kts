@@ -151,6 +151,9 @@ android {
 
     buildTypes {
         debug {
+            // Install the experiment alongside the regular app without
+            // replacing or updating it.
+            applicationIdSuffix = ".test"
             // Sentinel: debug builds skip the MainActivity self-check, so
             // this value is never read outside release.
             buildConfigField("String", "RELEASE_CERT_SHA256", "\"\"")

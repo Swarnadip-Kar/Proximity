@@ -11,6 +11,7 @@ enum StudentPhase {
   browsing,
   waiting,
   faceCheck,
+  experimentalToken,
   listening,
   marked,
   late,
