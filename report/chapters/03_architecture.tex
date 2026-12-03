@@ -1,0 +1,112 @@
+\chapter[BLE Mesh \& Wi-Fi Transport]{BLE Proximity Token Mesh and Local Wi-Fi Transport}
+\label{ch:radio}
+
+Field experimentation uncovered two critical transport bottlenecks: two-way BLE response proofs suffered asymmetric attenuation and 2.4\,GHz channel saturation in crowded halls, while \code{/24} TCP subnet scans caused campus Wi-Fi access points to kick client phones off the network. Proximity resolves both by decoupling air-gapped BLE challenge reception from deterministic local Wi-Fi HTTPS proving.
+
+\section{Option A Transition: BLE Tokens + Local Wi-Fi Proving}
+\label{sec:option_a}
+
+Proximity's original v1 design broadcast $C_j$ over BLE and required every student device to advertise personalized HMAC replies $R_{ID,j}$ back to the podium scanner. Across 100--500 student classrooms, body absorption caused rear-row returns to drop consistently (\code{no-ble-sighting}) while simultaneous replies flooded channels~37--39. \textbf{Option~A} eliminates reverse BLE proofs:
+\begin{itemize}[leftmargin=1.4em]
+    \item \textbf{Air-Gapped Downlink (BLE):} Broadcasts only the shared 8-byte challenge token $C_j$ (identical for every student in sub-epoch $j$) alongside a compact IP-hint.
+    \item \textbf{Deterministic Uplink (Local Wi-Fi / Hotspot HTTPS):} Each student posts signed proof payloads over campus Wi-Fi or mobile hotspot directly to \code{ProxServer} (\code{POST /prove}). Because $C_j$ is strictly excluded from LAN UDP announcements and \code{/window} fetches never mint $C_j$ for callers without the radio token, Wi-Fi upload preserves physical proximity while restoring reliable TCP delivery.
+\end{itemize}
+
+\section{19-Byte Primary Wire Format and Apple/Windows Interop}
+\label{sec:wire}
+
+To fit comfortably inside the legacy BLE~4.2 \unit{31}{B} primary advertising limit, \code{packages/protocol/lib/src/air.dart} serializes a \unit{30}{B} frame: 3~B Flags AD + 4~B 16-bit Service UUID \code{0xFCD2} + 23~B Manufacturer Data (\code{0xFFFF} + 19-byte \code{PX v0x03} payload). Because macOS and Windows Bluetooth stacks strip custom Manufacturer Data from primary advertisements, desktop hosts alternate two 128-bit service UUIDs constructed with JS-safe 64-bit halves: \code{kBaseP64 || C\_j} and \code{kBaseI64 ("IPHINT01") || ipv4 || portBE || 0000} (Figure~\ref{fig:wire_layout}).
+
+\begin{figure}[htbp]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+    byte/.style={draw=NavyPrimary, fill=SoftBg, minimum height=0.82cm, font=\scriptsize\ttfamily, align=center, inner sep=2pt},
+    hdr/.style={draw=TealAccent, fill=SoftTealBg, minimum height=0.82cm, font=\scriptsize\ttfamily, align=center, inner sep=2pt},
+    lbl/.style={font=\scriptsize\sffamily\bfseries\color{NavyPrimary}, anchor=west}
+]
+\node[lbl] at (-0.8, 2.25) {Primary BLE ADV Packet (30\,B $\le 31$\,B Limit) --- Android / Linux};
+\node[hdr, minimum width=1.5cm] (f) at (0.0, 1.45) {Flags\\3\,B};
+\node[hdr, minimum width=2.1cm, right=0pt of f] (s) {Svc \code{0xFCD2}\\4\,B};
+\node[hdr, minimum width=2.2cm, right=0pt of s] (m) {Mfg \code{0xFFFF}\\4\,B};
+\node[byte, minimum width=1.2cm, right=0pt of m] (px) {\code{'P','X'}\\2\,B};
+\node[byte, minimum width=0.9cm, right=0pt of px] (ver) {\code{0x03}\\1\,B};
+\node[byte, minimum width=0.9cm, right=0pt of ver] (typ) {\code{type}\\1\,B};
+\node[byte, minimum width=3.1cm, right=0pt of typ] (tok) {\code{token} ($C_j$)\\8\,B};
+\node[byte, minimum width=1.8cm, right=0pt of tok] (ip) {\code{ipv4}\\4\,B};
+\node[byte, minimum width=1.2cm, right=0pt of ip] (prt) {\code{port}\\2\,B};
+\node[byte, minimum width=1.2cm, right=0pt of prt] (flg) {\code{flags}\\1\,B};
+\draw[decorate,decoration={brace,amplitude=4pt,mirror},thick,color=NavyPrimary]
+  (px.south west) -- (flg.south east) node[midway,below=5pt,font=\scriptsize] {\code{kAirPayloadLen = 19\,B} (Flags: \code{b0}=relayed, \code{b1}=dense, \code{b2..b3}=hop \code{0..2}, \code{b4..b7}=0)};
+
+\node[lbl] at (-0.8, -0.1) {Apple / Windows Alternating Dual 128-Bit Service UUID Fallback};
+\node[hdr, anchor=west, minimum width=6.6cm] (u1) at (-0.8, -0.85) {v1 Challenge: \code{BaseP64 (8\,B)} $\parallel$ \code{C\_j (8\,B)}};
+\node[hdr, right=0.5cm of u1, minimum width=8.6cm] (u2) {v1 IP-Hint: \code{BaseI64 ("IPHINT01")} $\parallel$ \code{ipv4(4B)} $\parallel$ \code{portBE(2B)} $\parallel$ \code{0000}};
+\end{tikzpicture}%
+}
+\caption{Byte-exact \code{PX v0x03} BLE token payload and macOS/Windows dual 128-bit UUID fallback.}
+\label{fig:wire_layout}
+\end{figure}
+
+\section{BitChat-Derived Controlled Mesh Flooding and Local Discovery}
+\label{sec:mesh_discovery}
+
+\code{ProxBleEngine} (\code{packages/ble/lib/src/engine.dart}) adapts BitChat~\cite{bitchat} flooding to reach back rows while containing tokens inside the hall (Figure~\ref{fig:mesh_topology}):
+\begin{itemize}[leftmargin=1.4em]
+    \item \textbf{Tight Spatial \& Temporal Bounds:} Frames drop pre-parse below \code{-90\,dBm}, require $\ge -75\text{\,dBm}$ direct or $\ge -80\text{\,dBm}$ for relay, terminate at \code{kMaxRelayHop = 2} (\code{kTtlOriginate = 3}), and accept tokens strictly within $[0, 17\text{\,s})$.
+    \item \textbf{Congestion \& Low-RAM Safeguards:} Relays insert \code{10--220\,ms} random jitter, engage dense-mode throttling (\code{4/s} $\to$ \code{1/s}) above 20~sightings per 5\,s (hysteresis $<10$, cap 200), maintain dual 1,000-entry 5-min LRU dedup caches (token vs.\ sender), linger only \code{10\,s}, and re-arm silent BLE scans every \code{15\,s} up to \code{45\,s} (\code{silenceCap}). Via \code{RelayPolicy} and Android's \code{ActivityManager.MemoryInfo}, devices with $<4\text{\,GiB}$ RAM or iOS remain passive listeners. Linux hosts advertise via \code{bluez.dart} over D-Bus (\code{LEAdvertisingManager1}).
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+    podium/.style={draw=NavyPrimary, fill=NavyPrimary!10, rounded corners=4pt, thick, align=center, minimum width=3.3cm, minimum height=1.25cm, font=\scriptsize},
+    relay/.style={draw=TealAccent, fill=SoftTealBg, rounded corners=3pt, thick, align=center, minimum width=3.1cm, minimum height=1.15cm, font=\scriptsize},
+    passive/.style={draw=SlateText, fill=SoftBg, rounded corners=3pt, thick, align=center, minimum width=3.1cm, minimum height=1.15cm, font=\scriptsize},
+    outside/.style={draw=red!70!black, fill=red!6, dashed, rounded corners=3pt, thick, align=center, minimum width=2.9cm, minimum height=1.15cm, font=\scriptsize},
+    ble/.style={-{Stealth[length=2.1mm]}, thick, color=NavyPrimary},
+    mesh/.style={-{Stealth[length=2.1mm]}, thick, color=TealAccent},
+    wifi/.style={-{Stealth[length=2.1mm]}, densely dotted, thick, color=AmberWarn},
+    drop/.style={-{Stealth[length=2.0mm]}, dashed, color=red!70!black}
+]
+\node[podium] (host) at (0, 0) {\textbf{Professor Host}\\TX $C_j$ (\code{hop=0, ttl=3})\\HTTPS \code{:8443}};
+\node[relay] (r1) at (5.8, 1.4) {\textbf{Front-Row Relay}\\Android $\ge 4$\,GiB RAM\\RX $\ge -80$\,dBm, Jitter};
+\node[passive] (p1) at (5.8, -1.4) {\textbf{Front-Row Passive}\\iOS or $<4$\,GiB RAM\\RX Only (No Relay TX)};
+\node[relay] (r2) at (11.5, 1.4) {\textbf{Mid-Hall Student}\\Receives \code{hop=1}\\Forwards \code{hop=2} (Final)};
+\node[passive] (b1) at (11.5, -1.4) {\textbf{Back-Row Student}\\Hears \code{hop=2} Token\\Proves over Wi-Fi};
+\node[outside] (outbox) at (16.8, 0) {\textbf{Corridor / Outside}\\RSSI $<-90$\,dBm or\\$>\mathit{kMaxRelayHop}$ ($\to$ Drop)};
+
+\draw[ble] (host.north east) -- node[above, sloped, font=\scriptsize] {BLE $C_j$ ($\ge -75$\,dBm)} (r1.west);
+\draw[ble] (host.south east) -- node[below, sloped, font=\scriptsize] {BLE $C_j$} (p1.west);
+\draw[mesh] (r1.east) -- node[above, font=\scriptsize] {\code{hop=1}} (r2.west);
+\draw[mesh] (r1.south east) -- (b1.north west);
+\draw[mesh] (r2.south) -- node[right, font=\scriptsize] {\code{hop=2}} (b1.north);
+\draw[drop] (r2.east) -- node[above, sloped, font=\scriptsize] {Drop / Atten.} (outbox.north west);
+\draw[wifi] (b1.south) -- (11.5, -2.55) -| node[below, pos=0.25, font=\scriptsize] {Local Wi-Fi / Hotspot LAN HTTPS \code{POST /prove}} (host.south);
+\draw[wifi] (p1.south) -- (5.8, -2.25) -| (host.south);
+\end{tikzpicture}%
+}
+\caption{Option~A classroom mesh topology separating bounded BLE token dissemination from local Wi-Fi HTTPS proving.}
+\label{fig:mesh_topology}
+\end{figure}
+
+For host discovery without network sweeps, \code{lanAddressCandidates()} ranks physical interfaces (\code{!VPN +100}, private IPv4 \code{+10}, \code{wlan0/en0 +5}), hosts emit UDP beacons on port~\code{:54545} (every 2\,s, 12\,s expiry), BLE frames carry backup IP-hints across AP-isolated routers, and \code{\_lanSelfCheck()} alerts professors to macOS Firewall or VPN interference. Table~\ref{tab:http_api} summarizes \code{ProxServer}'s \code{shelf} TLS routes (\unit{2048}{bit} self-signed RSA) and bounded \code{RateLimiter} (\code{maxKeys=4096}).
+
+\begin{table}[htbp]
+\centering
+\caption{Classroom local Wi-Fi HTTPS endpoints on \code{ProxServer}.}
+\label{tab:http_api}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}p{0.23\textwidth} p{0.19\textwidth} Y@{}}
+\toprule
+\textbf{Route} & \textbf{Rate Limit / Auth} & \textbf{Behavior} \\
+\midrule
+\code{GET /window?org=} & \code{5/10\,s/IP} (Org check) & Window metadata, Crockford code, prof pin info, signed $\mathit{Sig}_p(j..j-3)$. \\
+\code{POST /prove} & \code{40/10\,s/IP}; \code{10/10\,s/IP|ID} & Validates $C_j$, $\mathit{Sig}_s, \mathit{Sig}_{\text{bind}}, \mathit{dSig}$, chain, liveness, RAM dup; issues $\mathit{Sig}_{\text{ack}}$. \\
+\code{POST /waiting}, \code{/leave} & \code{20/10\,s/IP} (\code{leaveToken}) & Queue registration; \code{/leave} enforces 16\,B client secret to stop peer ejection. \\
+\code{/manual-*}, \code{/live}, \code{/export} & Host Bearer (admin routes) & Offline manual approvals, live tally, signed CSV with \code{csvCell()} formula escaping. \\
+\bottomrule
+\end{tabularx}
+\end{table}

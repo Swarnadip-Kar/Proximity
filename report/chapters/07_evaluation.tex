@@ -1,0 +1,70 @@
+\chapter[Evaluation \& Conclusion]{Verification, Performance, Limitations, and Conclusion}
+\label{ch:eval}
+
+\section{Engineering Pivots and Automated Verification}
+\label{sec:eval_tests}
+
+Hardware and campus trials drove six critical pivots: replacing \code{/24} Wi-Fi port sweeps with passive UDP/BLE IP-hints, shifting from two-way BLE replies to Option~A (BLE tokens + local Wi-Fi HTTPS), calibrating MiniFASNetV2 raw-255 BGR inputs, decoupling Android KeyStore2 via \code{UserAuthPolicy.none} + save-time \code{UserPresenceGate}, implementing Google reference parity in \code{rkf50-leafSkip-factoryExpIgnore}, and unifying fragmented screens into token-enforced 3-tab shells.
+
+Executing the entire monorepo test suite locally on Flutter \code{3.47.7} / Dart \code{3.13.5} verified \textbf{1,709/1,709 automated tests passing} with \textbf{0 failures}, \textbf{0 skipped tests}, and \textbf{0 static analyzer issues} (\code{flutter analyze} in \code{9.6\,s}, Table~\ref{tab:eval_tests}). During \code{packages/transport/test/load\_test.dart}, instrumented host microbenchmarks measured \textbf{500 full \code{/prove} verifies in 249\,ms (2,001\,proofs/s)}, \textbf{1,000 verifies in 305\,ms}, and \textbf{3\,ms} for 1-vs-500 cosine duplicate face comparisons. Firestore emulator scripts (\code{rules-drill/sec-drill.mjs}) and cross-platform GitHub Actions workflows (\code{.github/workflows/build.yml}) were verified by source inspection.
+
+\begin{table}[htbp]
+\centering
+\caption{Observed automated verification results across the Proximity monorepo.}
+\label{tab:eval_tests}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}p{0.24\textwidth} p{0.22\textwidth} c Y@{}}
+\toprule
+\textbf{Module / Target} & \textbf{Command} & \textbf{Result} & \textbf{Verified Coverage Scope} \\
+\midrule
+\code{packages/protocol} & \code{dart test -r compact} & \textbf{225/225 Pass} & \code{AirPdu}, preimages, \code{PXK2}, RFC~5280/CBOR, CSV escaping. \\
+\code{packages/ble} & \code{dart test -r compact} & \textbf{39/39 Pass} & Relay TTL/hop bounds, RSSI floors, dense mode, dedup caches. \\
+\code{packages/transport} & \code{dart test -r compact} & \textbf{74/74 Pass} & RSA-2048 TLS, \code{VerifyWorker} (\textbf{2,001/s}), discovery, rate limits. \\
+\code{packages/storage} & \code{dart test -r compact} & \textbf{21/21 Pass} & Multi-round intersections, manual merges, draft recovery. \\
+\code{apps/proximity\_app} & \code{flutter test -r compact} & \textbf{1,350/1,350 Pass} & Drivers, liveness calibration, \code{SyncEngine}, UI widgets/shells. \\
+\midrule
+\textbf{Total Verification} & \code{flutter analyze} & \textbf{1,709/1,709 (0 issues)} & \textbf{0 failures, 0 skipped cases} across all 5 suites (\code{9.6\,s} analyze). \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{Security evaluation against concrete classroom attack vectors.}
+\label{tab:eval_threats}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}p{0.23\textwidth} p{0.27\textwidth} Y@{}}
+\toprule
+\textbf{Attack Vector} & \textbf{Adversary Action} & \textbf{Security Status / Mitigation} \\
+\midrule
+Unassisted Hostel Proxy & Relays QR/IP without live $C_j$. & \textbf{Mitigated:} Air-gapped $C_j$ omitted from LAN beacons; mesh bounded to \code{hop <= 2}, $-90\text{\,dBm}$. \\
+Screenshot / Display & Shows photo/tablet to camera. & \textbf{Mitigated:} Raw-255 MiniFASNetV2 ($T_l = 0.70$, $2.7\times$ crop) blocks screens; bound in $h_{\text{face}}$. \\
+Lent Spare Phone & Attends with friend's unlocked phone. & \textbf{Mitigated:} Host RAM cosine compare ($\ge 0.80$) flags duplicate faces as \code{FLAGGED}. \\
+Backup / File Clone & Copies \code{PXK2} to second device. & \textbf{Mitigated:} HW $\mathit{DEK}$, rotated $pk_D$, or changed \code{installId} fails AAD unwrap and $\mathit{dSig}$. \\
+Peer \code{/leave} / CSV & Scripts victim ejection or \code{=CMD}. & \textbf{Mitigated:} Per-client 16\,B \code{leaveToken}; \code{csvCell()} formula escaping + signed export. \\
+Accomplice Wormhole & Live \code{IP:Port:C\_j} sniffer (Ch.~\ref{ch:attack}). & \textbf{Open Vulnerability:} Requires UWB distance bounding / sub-2\,s optical-RF coupling. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Honest Limitations, Conclusion, and Future Scope}
+\label{sec:conclusion}
+
+Three empirical and security boundaries remain explicitly open: (1)~as demonstrated in Chapter~\ref{ch:attack}, a colluding classroom accomplice extracting \code{(IP, Port, C\_j)} via \code{watch\_ble\_broadcast.swift} enables off-site wormhole attendance when paired with a spoofed/hooked client or local BLE re-advertiser over campus Wi-Fi, (2)~operational FAR/FRR ROC distributions over labeled Proximity field captures remain \textbf{unmeasured} beyond upstream MiniFASNetV2 benchmarks ($\sim 98.2\%$ accuracy, $0.9984$ ROC-AUC)~\cite{silentface}, and (3)~live 500-device hall RF saturation remains future testing (with campus AP isolation needing hotspot fallback).
+
+In summary, Proximity delivers a rigorously verified, Spark-tier serverless architecture combining BLE proximity challenge tokens, deterministic local Wi-Fi HTTPS verification ($\ge 2,000\text{\,proofs/s}$), hardware-bound keys, and privacy-preserving on-device biometrics, paired with an honest adversarial evaluation. Four extensions define our roadmap: (1)~a dedicated key-authenticated \textbf{Admin App}, (2)~an institutional PKI root eliminating first-encounter TOFU ambiguity, (3)~empirical ROC calibration via \code{liveness\_calibration\_test.dart}, and (4)~\textbf{UWB time-of-flight distance bounding} + tighter token-epoch bounds to neutralize wormhole relays alongside normalized SQLite storage.
+
+\begin{thebibliography}{9}\small
+\addcontentsline{toc}{chapter}{Bibliography}
+\bibitem{bitchat} J.~Dorsey et al., \emph{BitChat: Decentralized P2P Messaging over BLE Mesh Flooding}, Spec., 2025.
+\bibitem{android_attest} Google AOSP, \emph{Verify Hardware-Backed Key Pairs with Key Attestation}, Android Docs.
+\bibitem{apple_attest} Apple Inc., \emph{DeviceCheck App Attest Service Specification}, Apple Developer Docs.
+\bibitem{rfc8032} S.~Josefsson and I.~Liusvaara, \emph{Edwards-Curve Digital Signature Algorithm (EdDSA)}, RFC~8032, 2017.
+\bibitem{rfc5280} D.~Cooper et al., \emph{Internet X.509 PKI Certificate and CRL Profile}, RFC~5280, 2008.
+\bibitem{nist_gcm} M.~Dworkin, \emph{Recommendation for Block Cipher Modes: GCM and GMAC}, NIST SP~800-38D, 2007.
+\bibitem{facenet} F.~Schroff et al., ``FaceNet: A Unified Embedding for Face Recognition,'' \emph{IEEE CVPR}, 2015.
+\bibitem{silentface} Minivision Technology, \emph{Silent-Face-Anti-Spoofing (MiniFASNetV2)}, GitHub Release, 2020.
+\bibitem{mlkit} Google LLC, \emph{ML Kit On-Device Face Detection}, Google Developers Docs.
+\end{thebibliography}

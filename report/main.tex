@@ -1,0 +1,22 @@
+\input{preamble}
+
+\begin{document}
+
+% Alphabetic hidden numbering on cover prevents duplicate roman @page.i anchors
+\pagenumbering{Alph}
+\input{frontmatter}
+
+% Arabic page numbering for main technical chapters
+\clearpage
+\pagenumbering{arabic}
+\setcounter{page}{1}
+
+\input{chapters/01_introduction}
+\input{chapters/02_background}
+\input{chapters/03_architecture}
+\input{chapters/04_crypto}
+\input{chapters/05_radio_transport}
+\input{chapters/06_attack_analysis}
+\input{chapters/07_evaluation}
+
+\end{document}

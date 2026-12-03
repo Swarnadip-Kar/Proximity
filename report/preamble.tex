@@ -1,0 +1,129 @@
+\documentclass[11pt,a4paper,oneside]{report}
+
+% --- Core typography & layout (XeTeX / Tectonic friendly) ---
+\usepackage{geometry}
+\geometry{
+  a4paper,
+  left=1.0in,
+  right=0.92in,
+  top=0.92in,
+  bottom=0.92in,
+  headheight=14pt,
+  headsep=15pt,
+  footskip=24pt
+}
+
+\usepackage{setspace}
+\setstretch{1.20}
+
+\usepackage{microtype}
+\usepackage{lmodern}
+\usepackage[T1]{fontenc}
+\usepackage[htt]{hyphenat}
+
+% --- Math, symbols, tables & floats ---
+\usepackage{amsmath,amssymb,mathtools}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{float}
+\usepackage[font=small,labelfont=bf,skip=5pt]{caption}
+\usepackage{enumitem}
+\setlist{nosep,topsep=3pt,partopsep=0pt}
+
+% --- Colors & callout boxes ---
+\usepackage[table,dvipsnames]{xcolor}
+\definecolor{NavyPrimary}{RGB}{18, 42, 76}
+\definecolor{SlateText}{RGB}{55, 65, 81}
+\definecolor{TealAccent}{RGB}{13, 118, 110}
+\definecolor{AmberWarn}{RGB}{180, 83, 9}
+\definecolor{SoftBg}{RGB}{246, 248, 252}
+\definecolor{SoftTealBg}{RGB}{240, 253, 250}
+\definecolor{SoftBorder}{RGB}{203, 213, 225}
+
+\usepackage[most]{tcolorbox}
+\tcbset{
+  proxbox/.style={
+    enhanced,
+    breakable,
+    colback=SoftBg,
+    colframe=NavyPrimary,
+    boxrule=0.6pt,
+    leftrule=3pt,
+    arc=2pt,
+    top=6pt,
+    bottom=6pt,
+    left=9pt,
+    right=9pt,
+    fonttitle=\bfseries\color{NavyPrimary},
+    colbacktitle=SoftBg,
+    attach title to upper={\par\smallskip}
+  }
+}
+
+% --- TikZ for architectural diagrams & byte layouts ---
+\usepackage{tikz}
+\usetikzlibrary{
+  arrows.meta,
+  positioning,
+  shapes.geometric,
+  backgrounds,
+  calc,
+  decorations.pathreplacing
+}
+
+% --- Compact Chapter & Section styling ---
+\usepackage{titlesec}
+\titleformat{\chapter}[display]
+  {\normalfont\large\bfseries\color{NavyPrimary}\raggedright}
+  {\MakeUppercase{\chaptername}\ \thechapter}
+  {4pt}
+  {\LARGE\bfseries\color{NavyPrimary}\raggedright}
+  [\vspace{3pt}\titlerule]
+\titlespacing*{\chapter}{0pt}{-16pt}{12pt}
+
+\titleformat{\section}
+  {\normalfont\large\bfseries\color{NavyPrimary}}
+  {\thesection}{0.7em}{}
+\titlespacing*{\section}{0pt}{10pt}{4pt}
+
+\titleformat{\subsection}
+  {\normalfont\normalsize\bfseries\color{SlateText}}
+  {\thesubsection}{0.6em}{}
+\titlespacing*{\subsection}{0pt}{8pt}{3pt}
+
+% --- Headers & Footers ---
+\usepackage{fancyhdr}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\footnotesize\nouppercase{\leftmark}}
+\fancyhead[R]{\footnotesize\textit{Proximity -- B.Tech.\ Project Report}}
+\fancyfoot[C]{\small\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\footrulewidth}{0pt}
+
+\fancypagestyle{plain}{
+  \fancyhf{}
+  \fancyfoot[C]{\small\thepage}
+  \renewcommand{\headrulewidth}{0pt}
+}
+
+% --- Table helpers & clean unit spacing ---
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcommand{\code}[1]{\texttt{\small #1}}
+\newcommand{\unit}[2]{\mbox{#1\,#2}}
+\tolerance=1200
+\emergencystretch=3em
+\hbadness=1500
+\setcounter{tocdepth}{2}
+
+% --- Hyperlinks (load last) ---
+\usepackage[
+  colorlinks=true,
+  linkcolor=NavyPrimary,
+  citecolor=TealAccent,
+  urlcolor=NavyPrimary,
+  bookmarksnumbered=true,
+  pdftitle={Proximity: Campus Attendance via BLE Proximity Tokens, Local Wi-Fi Transport, Hardware-Bound Keys, and On-Device Biometrics},
+  pdfauthor={Gaurav Kumar (12340790), Swarnadip Kar (12342210)}
+]{hyperref}

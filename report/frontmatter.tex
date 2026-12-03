@@ -1,0 +1,78 @@
+% ============================================================================
+% TITLE PAGE
+% ============================================================================
+\begin{titlepage}
+\thispagestyle{empty}
+\begin{center}
+
+\vspace*{0.2cm}
+{\large\bfseries\MakeUppercase{Indian Institute of Technology Bhilai}\par}
+\vspace{0.15cm}
+{\normalsize Department of Computer Science and Engineering\par}
+\vspace{0.25cm}
+\textcolor{NavyPrimary}{\rule{0.85\textwidth}{1.5pt}}
+
+\vspace{1.2cm}
+{\small\textsc{B.Tech.\ Project Report}\par}
+\vspace{0.45cm}
+
+{\Huge\bfseries\color{NavyPrimary} Proximity\par}
+\vspace{0.35cm}
+{\LARGE\bfseries A Classroom-Local Campus Attendance System via BLE Proximity Tokens, Local Wi-Fi Transport, Hardware-Bound Keys, and On-Device Biometrics\par}
+
+\vspace{1.1cm}
+\textcolor{SoftBorder}{\rule{0.55\textwidth}{0.8pt}}
+\vspace{1.3cm}
+
+{\normalsize\textit{Submitted by}\par}
+\vspace{0.35cm}
+\begin{tabular}{@{}l@{\hspace{1.8cm}}l@{}}
+\textbf{Gaurav Kumar} & Roll No.\ \texttt{12340790} \\
+\textbf{Swarnadip Kar} & Roll No.\ \texttt{12342210} \\
+\end{tabular}
+\par\vspace{0.25cm}
+{\small (4th Year B.Tech., CSE Department, IIT Bhilai)\par}
+
+\vspace{1.0cm}
+{\normalsize\textit{Under the Supervision of}\par}
+\vspace{0.35cm}
+\textbf{Prof.\ Dhiman Saha} \quad and \quad \textbf{Prof.\ Amit Dhar}\par
+{\small Department of Computer Science and Engineering, IIT Bhilai\par}
+
+\vfill
+\textcolor{NavyPrimary}{\rule{0.85\textwidth}{1.5pt}}\\[0.35cm]
+{\normalsize
+Department of Computer Science and Engineering\\
+Indian Institute of Technology Bhilai\\
+Chhattisgarh, India
+}
+\end{center}
+\end{titlepage}
+
+% ============================================================================
+% ABSTRACT & ACKNOWLEDGEMENTS
+% ============================================================================
+\clearpage
+\pagenumbering{roman}
+\thispagestyle{plain}
+
+\section*{Abstract}
+\addcontentsline{toc}{chapter}{Abstract}
+
+Conventional digital attendance methods---projected QR codes, timed web passcodes, and GPS geofencing---regularly fail in lecture halls due to remote relay attacks (screenshots shared via messaging apps), buddy-phone lending, enterprise Wi-Fi client isolation, and reliance on paid cloud compute during peak class transitions. Conversely, centralized biometric kiosks raise cost, queuing, and template privacy concerns.
+
+\textbf{Proximity} solves campus attendance by binding \emph{Three Proofs in One Moment} without requiring Internet connectivity during class: (1)~\textbf{Physical Nearness} via a rotating 10-second 8-byte challenge token broadcast solely over Bluetooth Low Energy (BLE) with bounded front-row controlled mesh flooding; (2)~\textbf{Device Ownership} via an Ed25519 identity keypair sealed inside an AAD-bound AES-256-GCM \code{PXK2} envelope paired with a hardware-backed ECDSA P-256 / Apple Secure Enclave key verified offline against pinned manufacturer CA roots; and (3)~\textbf{Physical Holder Presence} via on-device 5-angle FaceNet matching and calibrated MiniFASNetV2 passive liveness detection ($T_l = 0.70$), supplemented by RAM-only same-face deduplication on the professor's host to flag sequential marks on lent devices. Crucially, while BLE carries only the shared proximity challenge token and optional host IP-hint, each student submits their signed attendance proof directly over \textbf{local classroom Wi-Fi (or hotspot) HTTPS} to the professor's local TLS server (\code{ProxServer}), returning a signed non-repudiable acknowledgement receipt.
+
+One-time enrollment and post-class record synchronization operate over Cloud Firestore (zero-cost Spark plan) using declarative security rules enforcing 30-day device-move/face-rescan cooldowns, 60-day lost-phone exemptions, and 180-day lazy reclamation. Across the implemented 68,628-LOC Dart/Flutter monorepo (\code{protocol}, \code{ble}, \code{transport}, \code{storage}, and \code{proximity\_app}), all \textbf{1,709 automated unit and widget tests pass} with zero analyzer issues, while host verification microbenchmarks achieve \textbf{2,001 full proofs per second}.
+
+\vspace{0.8cm}
+\section*{Acknowledgements}
+\addcontentsline{toc}{chapter}{Acknowledgements}
+
+We sincerely thank our supervisors, \textbf{Prof.\ Dhiman Saha} and \textbf{Prof.\ Amit Dhar}, Department of Computer Science and Engineering, IIT Bhilai, for their continuous technical mentorship, adversarial design reviews, and insistence on rigorous engineering verification and empirical honesty throughout this B.Tech.\ project. We also appreciate the BitChat, Silent-Face-Anti-Spoofing, ML~Kit, TensorFlow Lite, and Flutter open-source contributors, as well as fellow IIT Bhilai volunteers whose testing uncovered critical Android KeyStore2, Wi-Fi firewall, and dark-classroom camera edge cases.
+
+% ============================================================================
+% TABLE OF CONTENTS
+% ============================================================================
+\clearpage
+\tableofcontents

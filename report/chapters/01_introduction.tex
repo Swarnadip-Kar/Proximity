@@ -1,0 +1,104 @@
+\chapter[Introduction \& Overview]{Introduction and System Overview}
+\label{ch:intro}
+
+Conventional campus attendance methods---verbal roll calls, projected QR codes, timed web passcodes, and GPS geofencing---fail routinely under everyday student evasion and institutional network constraints. Seated accomplices photograph or forward projected QR links via messaging apps to absent peers in hostels within seconds, friends carry locked or unlocked spare phones sequentially to double-mark attendance, enterprise campus access points isolate wireless peers (\code{/24} host sweeps fail or trigger SSID bans), and free serverless cloud tiers cannot absorb synchronized 300-student write bursts cleanly. Meanwhile, centralized biometric kiosks and server-side facial recognition introduce dedicated hardware costs, door queues, and long-term biometric privacy liabilities.
+
+\textbf{Proximity} is a cross-platform attendance system engineered around a strict division of wireless transport responsibilities: \textbf{Bluetooth Low Energy (BLE)} broadcasts exclusively an ephemeral 10-second air-gapped proximity challenge token (with optional host IP hint), whereas actual student proof submissions and confirmations travel over \textbf{local classroom Wi-Fi (or mobile hotspot) HTTPS} directly to the professor's local host server (\code{ProxServer}). No Internet connectivity is required inside the lecture hall; cloud communication with Cloud Firestore (Firebase Spark zero-cost tier) is restricted to one-time account/device enrollment and post-class asynchronous record synchronization.
+
+\section{Design Philosophy: Three Proofs in One Moment}
+\label{sec:three_proofs}
+
+\begin{tcolorbox}[proxbox,title={The Proximity Security Invariant: Three Proofs in One Moment}]
+Every accepted attendance confirmation binds three independent local proofs simultaneously:
+\begin{enumerate}[leftmargin=1.3em,itemsep=2pt]
+    \item \textbf{Physical Nearness (BLE Token):} Possession of a 64-bit random challenge $C_j$ broadcast solely over short-range BLE (with bounded $\le 2$-hop front-row mesh forwarding), excluded from Wi-Fi discovery beacons.
+    \item \textbf{Device Ownership (Hardware Keys):} Dual signatures $\mathit{Sig}_s$ (Ed25519 identity key $SK_s$ sealed inside an AAD-bound 64-byte AES-256-GCM \code{PXK2} envelope) and $\mathit{dSig}$ (hardware-attested ECDSA P-256 or Apple Secure Enclave key $DKey$).
+    \item \textbf{Holder Presence (On-Device Biometrics):} Local 5-angle FaceNet verification ($T_f = 0.70$) gated by calibrated MiniFASNetV2 passive liveness ($T_l = 0.70$) bound into $h_{\text{face}}$, paired with RAM-only same-face duplicate checks on the host.
+\end{enumerate}
+\end{tcolorbox}
+
+Three additional architectural rules govern deployment: \textbf{fail-closed off-mobile trust} (desktop and web builds enforce \code{requireMobileFace()} to block biometric enrollment or student marking on platforms lacking trusted silicon keystores), \textbf{zero cloud biometric templates} (only an irreversible SHA-256 digest \code{faceIdOf} traverses Firestore), and \textbf{rosterless Trust-on-First-Use (TOFU)} reinforced by public-key directory pinning.
+
+\section{Monorepo Decomposition and Platform Capabilities}
+\label{sec:monorepo}
+
+The repository spans \textbf{68,628 lines of Dart across 217 source files} organized into four reusable core packages and the six-target Flutter application (Tables~\ref{tab:packages} and~\ref{tab:platforms}). Figure~\ref{fig:arch_overview} depicts the complete two-phase operational lifecycle across setup, classroom execution, and cloud sync.
+
+\begin{table}[htbp]
+\centering
+\caption{Monorepo module footprint across pure-Dart packages and the application layer.}
+\label{tab:packages}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}p{0.24\textwidth} r r r Y@{}}
+\toprule
+\textbf{Module} & \textbf{Files} & \textbf{Tests} & \textbf{LOC} & \textbf{Core Responsibilities} \\
+\midrule
+\code{packages/protocol} & 24 & 18 & 5,388 & \code{AirPdu} packing, Ed25519/ECDSA/AES-GCM \code{PXK2}, RFC~5280 \& Apple CBOR verifiers, \code{face\_print}, CSV hardening. \\
+\code{packages/ble} & 9 & 3 & 1,316 & \code{ProxBleEngine} mesh flooding, RSSI/TTL/dense hysteresis, Linux BlueZ D-Bus shim (\code{bluez.dart}), \code{BleLog}. \\
+\code{packages/transport} & 11 & 5 & 4,127 & RSA-2048 TLS \code{ProxServer}/\code{ProxClient}, UDP \code{:54545} discovery, \code{RateLimiter}, \code{VerifyWorker} isolate. \\
+\code{packages/storage} & 1 & 1 & 736 & \code{TallyStore}, multi-round intersections, manual overrides, draft crash-recovery snapshots. \\
+\code{apps/proximity\_app} & 172 & 127 & 57,061 & 3-tab UI shells, drivers, ML~Kit + TFLite liveness, \code{HwDeviceKey}, \code{SyncEngine}, \code{MainActivity.kt}. \\
+\midrule
+\textbf{Total Monorepo} & \textbf{217} & \textbf{154} & \textbf{68,628} & OS-agnostic package split permits headless unit testing without emulators. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{Six-target capability matrix and fail-closed trust boundaries in Proximity.}
+\label{tab:platforms}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}l c c c c l Y@{}}
+\toprule
+\textbf{Platform} & \textbf{Host} & \textbf{Mark} & \textbf{BLE Mode} & \textbf{Sync} & \textbf{HW Key} & \textbf{Key Constraints \& Notes} \\
+\midrule
+\textbf{Android} & \checkmark & \checkmark & Adv+Scan+Mesh & \checkmark & TEE / SB & Full student \& host; passive relay below \unit{4}{GiB} RAM. \\
+\textbf{iOS} & \checkmark & \checkmark & v1 UUID+Scan & \checkmark & Secure Enc. & Passive listen only (no relay); App Attest CBOR; paid Apple App Check. \\
+\textbf{macOS} & \checkmark & --- & Dual v1 UUIDs & \checkmark & Ephemeral & Podium host + records; strips Mfg data (uses dual v1 UUIDs). \\
+\textbf{Windows} & \checkmark & --- & Dual v1 UUIDs & \checkmark & Ephemeral & Podium host + records; alternates dual v1 UUIDs matching macOS. \\
+\textbf{Linux} & \checkmark & --- & BlueZ D-Bus & \checkmark & Ephemeral & Custom \code{bluez.dart} D-Bus \code{LEAdvertisingManager1} shim. \\
+\textbf{Web} & --- & --- & --- & \checkmark & None & Cloud-backed records/CSV only; \code{dart:io}-free + 53-bit JS \code{\_u64}. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+    box/.style={draw=NavyPrimary, fill=SoftBg, rounded corners=3pt, thick, align=center, minimum height=1.1cm, minimum width=3.9cm, font=\scriptsize},
+    cloud/.style={draw=TealAccent, fill=SoftTealBg, rounded corners=5pt, thick, align=center, minimum height=1.1cm, minimum width=4.0cm, font=\scriptsize},
+    arrow/.style={-{Stealth[length=2.3mm]}, thick, color=NavyPrimary},
+    dashedarrow/.style={-{Stealth[length=2.3mm]}, dashed, thick, color=TealAccent},
+    phase/.style={font=\bfseries\scriptsize\color{NavyPrimary}, anchor=west}
+]
+\node[phase] at (-2.1, 3.25) {Phase 0: One-Time Online Setup (Internet)};
+\node[box] (stuEnroll) at (0.0, 2.15) {\textbf{Student Mobile} (Android/iOS)\\5-Angle Face + $DKey$ + \code{PXK2}};
+\node[cloud] (firestore) at (7.5, 2.15) {\textbf{Cloud Firestore} (\code{proximity-attendence})\\Rules (30d/60d/180d) + Key Pins};
+\node[box] (profPrep) at (15.0, 2.15) {\textbf{Professor Device}\\Role Claim + Key Pin + Course Sync};
+
+\draw[dashedarrow] (stuEnroll.east) -- node[above, font=\scriptsize] {Claim} (firestore.west);
+\draw[dashedarrow] (profPrep.west) -- node[above, font=\scriptsize] {\code{PK\_p}} (firestore.east);
+
+\begin{scope}[on background layer]
+\draw[fill=gray!6, draw=SoftBorder, rounded corners=4pt] (-2.1, -3.0) rectangle (17.1, 0.75);
+\end{scope}
+\node[phase] at (-2.1, 1.05) {Phase 1--2: Classroom Execution (BLE Token + Local Wi-Fi HTTPS, No Internet)};
+
+\node[box] (profHost) at (0.0, -0.45) {\textbf{Professor Host} (\code{ProxServer})\\TLS \code{:8443} + UDP \code{:54545}\\Ephemeral $SK_p, PK_p$ + RAM Dup};
+\node[box] (frontRow) at (7.5, -0.1) {\textbf{Front-Row Student} (Relay $\ge 4$\,GiB)\\BLE Scan $\to$ Jitter $\to$ Re-ADV $C_j$\\Passive Liveness + FaceNet};
+\node[box] (backRow) at (15.0, -0.45) {\textbf{Back-Row Student} (Passive OK)\\Receives $C_j$ (Hop $\le 2$)\\Signs $\mathit{Sig}_s, \mathit{dSig}$};
+
+\draw[arrow] (profHost.east) -- node[above, sloped, font=\scriptsize] {BLE $C_j$ + Hint} (frontRow.west);
+\draw[arrow] (frontRow.east) -- node[above, sloped, font=\scriptsize] {Relay ($\le 2$ hops)} (backRow.west);
+\draw[arrow, color=TealAccent] (backRow.south) -- (15.0, -2.35) -| node[below, pos=0.25, font=\scriptsize] {Local Wi-Fi / Hotspot HTTPS \code{POST /prove} ($C_j$, $\mathit{Sig}_s$, $\mathit{dSig}$, $v_{\text{face}}$) $\leftrightarrow$ Signed $\mathit{Sig}_{\text{ack}}$} (profHost.south);
+\draw[arrow, color=TealAccent] (frontRow.south) |- (7.5, -1.85) -| (profHost.south);
+\node[font=\scriptsize\itshape, color=SlateText] at (7.5, -3.4) {Post-Class Online Sync: \code{SyncEngine} uploads round intersections \& CSV exports to \code{classSessions/\{id\}}};
+\end{tikzpicture}%
+}
+\caption{Two-phase operational split separating one-time cloud enrollment from local BLE + Wi-Fi classroom execution.}
+\label{fig:arch_overview}
+\end{figure}

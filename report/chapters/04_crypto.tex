@@ -1,0 +1,67 @@
+\chapter[On-Device Biometrics]{On-Device Biometrics and Passive Anti-Spoofing}
+\label{ch:biometrics}
+
+To prevent spare-phone lending and photograph/display spoofing while safeguarding student biometric privacy, all template storage, facial similarity scoring, and passive anti-spoofing run exclusively on the student's handset. Neither camera images nor raw FaceNet vectors ever enter cloud servers; Cloud Firestore stores only the irreversible identity tag $\mathit{faceIdOf}(e, i) = \mathrm{hex}(\mathrm{SHA256}(\mathit{emailLower} \parallel \mathit{installId}))$ for 30-day rescan enforcement.
+
+\section{Pose-Guided 5-Angle Enrollment and Dark-Room Ergonomics}
+\label{sec:enroll}
+
+During onboarding (\code{enroll\_capture\_session.dart}, \code{pose\_gate.dart}), \code{EnrollPoseWindows} collects five distinct Euler pose angles detected via Google ML~Kit~\cite{mlkit} prior to atomic commit (\code{kFaceVerifierVer = 'face\_\-verification/\-0.3.9+\-b45ab893'}, cosine match threshold \code{kFaceThreshold = 0.70}, Table~\ref{tab:pose}).
+
+\begin{table}[htbp]
+\centering
+\caption{Guided 5-angle enrollment pose windows (\code{EnrollPoseWindows}).}
+\label{tab:pose}
+\footnotesize
+\begin{tabular}{@{}l c c c@{}}
+\toprule
+\textbf{Slot} & \textbf{Horizontal Yaw ($\psi$)} & \textbf{Vertical Pitch ($\theta$)} & \textbf{Roll Bound ($|\phi|$)} \\
+\midrule
+\textbf{Centre} & $|\psi| \le 12^\circ$ & $|\theta| \le 12^\circ$ & $\le 20^\circ$ \\
+\textbf{Left / Right} & $8^\circ \le |\psi| \le 35^\circ$ (per side) & $|\theta| \le 15^\circ$ & $\le 20^\circ$ \\
+\textbf{Up / Down} & $|\psi| \le 15^\circ$ & $8^\circ \le |\theta| \le 30^\circ$ (up / down) & $\le 20^\circ$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+To prevent silent stalls inside dimly lit auditoriums, Android's \code{Sensor.TYPE\_LIGHT} ($<30\text{\,lx}$ dark / $>500\text{\,lx}$ bright) and 300\,ms preview brightness frames drive \code{FlashAssist}, smoothly illuminating a soft display-glow ring after 2~dark probes (\code{\_darkGlow}) and displaying user prompts after 3~dark probes (\code{darkStall}) or 4~faceless beats (\code{blindStall}).
+
+\section{Calibrated MiniFASNetV2 Liveness and Crash Safety}
+\label{sec:liveness}
+
+Passive presentation attack detection runs offline via \code{tflite\_flutter} on the \unit{1.85}{MB} \code{silentface-minifasnetv2-27-80x80.tflite} CNN (\code{kLivenessVer = 'liveness/\-minifasnet-v2-\-27-80x80-\-raw255+\-4ff758f4'})~\cite{silentface} across a 5-still concurrent \code{Future.wait} burst (Figure~\ref{fig:liveness_pipe}):
+\begin{enumerate}[leftmargin=1.4em]
+    \item \textbf{BGR Raw-255 $2.7\times$ Preprocessing:} Initial $[0, 1]$ RGB scaling collapsed live indoor faces near $0.005$. Matching Silent-Face's raw $[0, 255]$ BGR float32 NCHW \code{[1,3,80,80]} layout over a $2.7\times$ scaled context box restored clean separation ($0.975$--$0.984$ live vs.\ $0.026$ LCD moire and $0.243$ screen recapture blur) under cutoff $T_l = 0.70$ with a $0.10$ near-miss retry band.
+    \item \textbf{EXIF-Blind Alignment \& Quality Gates:} Baking frame orientation at $160\text{\,px}$ and invoking \code{InputImage.fromBitmap} eliminates EXIF box-crop mismatches across rotated cameras, while Laplacian sharpness ($<10.0$) and luminance bounds ($<12.0$ or $>244.0$; $\ge 70.0$ optimal) filter blurred frames via non-penalizing \code{LivenessUnreadable} retries.
+    \item \textbf{Main-Isolate Native Safety:} Invoking \code{verifyFromImagePathIsolate} from background isolates triggered uncatchable native engine \code{SIGABRT} assertions over \code{BackgroundIsolateBinaryMessenger}; running prewarmed FaceNet extraction on the main isolate while scoring TFLite liveness buffers concurrently resolved all crashes.
+\end{enumerate}
+
+\begin{figure}[htbp]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+    box/.style={draw=NavyPrimary, fill=SoftBg, rounded corners=2pt, thick, align=center, font=\scriptsize, minimum height=0.95cm, inner sep=4pt},
+    gate/.style={draw=AmberWarn, fill=orange!6, rounded corners=2pt, thick, align=center, font=\scriptsize, minimum height=0.95cm, inner sep=4pt},
+    outbox/.style={draw=TealAccent, fill=SoftTealBg, rounded corners=2pt, thick, align=center, font=\scriptsize, minimum height=0.95cm, inner sep=4pt},
+    arr/.style={-{Stealth[length=2.1mm]}, thick, color=NavyPrimary},
+    node distance=0.5cm and 0.55cm
+]
+\node[box] (cap) at (0,0) {5-Still Burst\\(\code{Future.wait})};
+\node[box, right=of cap] (dec) {EXIF-Bake + 160\,px\\ML Kit \code{fromBitmap}};
+\node[gate, right=of dec] (qual) {Quality Gates\\Sharp $\ge 10$, Bright $12..244$};
+\node[box, right=of qual] (crop) {$2.7\times$ BBox Crop\\BGR Raw \code{0..255} \code{[1,3,80,80]}};
+\node[outbox, right=of crop] (cnn) {MiniFASNetV2\\Softmax Live $\ge 0.70$};
+\draw[arr] (cap) -- (dec);
+\draw[arr] (dec) -- (qual);
+\draw[arr] (qual) -- (crop);
+\draw[arr] (crop) -- (cnn);
+\end{tikzpicture}%
+}
+\caption{Concurrent passive liveness burst pipeline with quality filtering and raw-255 BGR alignment.}
+\label{fig:liveness_pipe}
+\end{figure}
+
+\section{LAN RAM-Only Same-Face Duplicate Detection}
+\label{sec:dup}
+
+To expose sequential double-taps on lent devices, \code{face\_print.dart} quantizes the L2-normalized 512-d FaceNet embedding into 512 int8 bytes (684 base64 chars) sent solely over local Wi-Fi \code{POST /prove}. The professor host compares incoming vectors against active session attendees strictly in RAM ($O(N)$ integer dot product); pairs scoring $\ge 0.80$ (\code{kFaceDupThreshold}) group both entries under \code{FLAGGED} (Duplicate) and stash single-round confirmations until a one-tap professor override (\code{dupOverrides}), wiping all RAM vectors on session close.

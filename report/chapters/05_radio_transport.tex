@@ -1,0 +1,39 @@
+\chapter[Hardening, Sync \& UI]{System Hardening, Cloud Rules, and UI Architecture}
+\label{ch:hardening}
+
+\section{Audit Closures (F1--F7) and Android KeyStore2 Adaptation}
+\label{sec:hardening_audit}
+
+Seven historical audit vulnerabilities (F1--F7 in \code{PROXIMITY\_SECURITY.md}) were systematically closed: enforcing sealed-only \code{PXK2} key custody without raw-seed bypasses (F1), binding $DKey$ hardware signatures into $\mathit{Sig}_s$, linking MiniFASNetV2 liveness into $h_{\text{face}}$, adding \code{IntegrityGate} + Firebase App Check + disk-cached \code{ForceUpdate}, pinning \code{profDevices} and \code{studentDirectory.pkS}, verifying Apple App Attest CBOR, and enforcing 16-byte \code{leaveToken} secrets on \code{/leave}.
+
+Binding lock-screen authentication flags inside Android KeyStore2 (\code{setUser\-Authentication\-Required(true)}) caused widespread \code{LSKF UNINITIALIZED} failures on Xiaomi/Redmi/Samsung phones (Android 12--15, AOSP \code{399653576}). Proximity resolved this via prompt-free AES-GCM storage (\code{SecureStoreOptions}) and \code{UserAuthPolicy.none} hardware keys while enforcing explicit OS biometric/PIN confirmation (\code{UserPresenceGate} via \code{local\_auth}) atomically at Enrollment Save (rolling back cleanly on storage errors), and gating mark-time signing strictly behind a fresh 5-minute \code{FaceGate} + liveness ticket. Native \code{MainActivity.kt} adds \code{FLAG\_SECURE} and release SHA-256 signing-cert verification (\code{9DA92917...30A56569}, bounded by \code{PROX\_PILOT\_SIDELOAD} kill-switches), while \code{IntegrityGate} (\code{flutter\_security\_suite}) blocks tampered enrollments and embeds signed tamper hashes into proofs.
+
+\section{Cloud Firestore Rules, Offline Sync, and UI Architecture}
+\label{sec:cloud_ui}
+
+Operating on the zero-cost Firebase Spark tier, \code{firestore.rules} (534 lines) protects seven collections (\code{users}, \code{studentDevices}, \code{deviceInstalls}, \code{studentDirectory}, \code{profDevices}, \code{classSessions} capped at 600 attendees, and \code{app\_config/min\_version}) using server \code{request.time} bounds ($\pm 1\text{\,h}$ clock tolerance). Figure~\ref{fig:cloud_fsm} traces its temporal anti-churn guarantees: 30-day device-move and face-rescan locks, immediate \code{isSamePhoneReclaim} on identical \code{installId}, 60-day lost-phone exemption, and 180-day owner-lazy reclamation.
+
+\begin{figure}[htbp]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+    state/.style={draw=NavyPrimary, fill=SoftBg, rounded corners=4pt, thick, align=center, minimum width=3.8cm, minimum height=1.2cm, font=\scriptsize},
+    rule/.style={draw=TealAccent, fill=SoftTealBg, rounded corners=4pt, thick, align=center, minimum width=4.0cm, minimum height=1.2cm, font=\scriptsize},
+    arr/.style={-{Stealth[length=2.1mm]}, thick, color=NavyPrimary}
+]
+\node[state] (fresh) at (0, 0) {\textbf{Unclaimed Account}\\No \code{studentDevices} doc};
+\node[rule] (active) at (7.0, 0) {\textbf{Bound Active Device}\\30d Move \& Face Cooldowns};
+\node[state] (lost) at (14.4, 1.55) {\textbf{Lost-Phone Grace}\\Idle $\ge 60$\,d (\code{kStudentLostPhoneStale})};
+\node[state] (purge) at (14.4, -1.55) {\textbf{Owner-Lazy Purge}\\Idle $\ge 180$\,d (\code{kStudentPurgeStale})};
+\draw[arr] (fresh.east) -- node[above, font=\scriptsize] {Atomic Claim} (active.west);
+\draw[arr] (active.east) to[out=34,in=180] node[above, sloped, font=\scriptsize] {60d stale?} (lost.west);
+\draw[arr] (lost.south west) to[out=205,in=-5] node[below, sloped, font=\scriptsize] {Unlocks move} (active.south east);
+\draw[arr] (active.north west) .. controls (4.6, 2.0) and (9.4, 2.0) .. node[above, font=\scriptsize] {\code{isSamePhoneReclaim} (bypasses 30d move lock)} (active.north east);
+\draw[arr, dashed] (active.south east) to[out=-34,in=180] node[below, sloped, font=\scriptsize] {180d idle reclaim} (purge.west);
+\end{tikzpicture}%
+}
+\caption{Firestore Security Rules device claim, same-phone reclaim bypass, and cooldown state transitions.}
+\label{fig:cloud_fsm}
+\end{figure}
+
+Post-class, \code{SyncEngine} handles union-merged uploads, 500-tombstone caps, 7\,d CRL refreshes, and jittered backoff ($5\text{\,s} \to 60\text{\,s} \to 900\text{\,s}$). The redesigned UI (\code{presentation} $\to$ \code{state} $\to$ \code{data} $\to$ \code{service}) combines CI-checked \code{ProximityColors} tokens, serialized \code{SetupFlowScreen}, 3-tab role shells (\code{Mark/Live}, \code{Courses}, \code{Account}), \code{SelectionScope}, \code{ManualAddForm}, 150-min crash drafts, 50k-line 13-tag \code{BleLog}, and isolate offloads (\code{VerifyWorker} 5\,s; \code{records\_isolate} at $\ge 8$ sessions / $\ge 256\text{\,KiB}$ / $\ge 40$ records).
