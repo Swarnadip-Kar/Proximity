@@ -43,21 +43,21 @@ where $d_8 \in \{0:\text{confirmed},\, 1:\text{late},\, 2:\text{invalid}\}$ and 
 \centering
 \resizebox{\textwidth}{!}{%
 \begin{tikzpicture}[
-    blk/.style={draw=NavyPrimary, fill=SoftBg, rounded corners=2pt, thick, align=center, font=\scriptsize, minimum height=0.8cm, inner sep=4pt},
-    sec/.style={draw=TealAccent, fill=SoftTealBg, rounded corners=2pt, thick, align=center, font=\scriptsize, minimum height=0.8cm, inner sep=4pt},
-    key/.style={draw=AmberWarn, fill=orange!6, rounded corners=2pt, thick, align=center, font=\scriptsize, minimum height=0.8cm, inner sep=4pt},
+    blk/.style={draw=NavyPrimary, fill=SoftBg, rounded corners=2pt, thick, align=center, font=\scriptsize, minimum height=0.76cm, inner sep=4pt},
+    sec/.style={draw=TealAccent, fill=SoftTealBg, rounded corners=2pt, thick, align=center, font=\scriptsize, minimum height=0.76cm, inner sep=4pt},
+    key/.style={draw=AmberWarn, fill=orange!6, rounded corners=2pt, thick, align=center, font=\scriptsize, minimum height=0.76cm, inner sep=4pt},
     arr/.style={-{Stealth[length=2.1mm]}, thick, color=NavyPrimary}
 ]
-\node[font=\bfseries\scriptsize\color{NavyPrimary}] at (3.6, 3.85) {Student Mobile Assembly (\code{RealStudentDriver})};
-\node[blk, minimum width=2.0cm] (ble) at (0.6, 2.8) {BLE $C_j$};
-\node[blk, minimum width=2.8cm] (face) at (3.6, 2.8) {FaceNet + Liveness ($h_{\text{face}}$)};
-\node[blk, minimum width=2.3cm] (integ) at (6.6, 2.8) {\code{IntegrityGate} ($H_{\text{int}}$)};
+\node[font=\bfseries\scriptsize\color{NavyPrimary}] at (3.7, 3.65) {Student Mobile Assembly (\code{RealStudentDriver})};
+\node[blk, minimum width=1.6cm] (ble) at (0.5, 2.72) {BLE $C_j$};
+\node[blk, minimum width=2.8cm] (face) at (3.3, 2.72) {FaceNet + Liveness\\($h_{\text{face}}$)};
+\node[blk, minimum width=2.3cm] (integ) at (6.5, 2.72) {\code{IntegrityGate}\\($H_{\text{int}}$)};
 
-\node[key, minimum width=3.5cm] (pxk2) at (1.5, 1.45) {Unseal \code{PXK2} $\to SK_s$ (AAD)};
-\node[key, minimum width=3.4cm] (dkey) at (5.7, 1.45) {HW Keystore / Enclave $DKey$};
+\node[key, minimum width=3.4cm] (pxk2) at (1.45, 1.45) {Unseal \code{PXK2} $\to SK_s$\\(AAD-checked)};
+\node[key, minimum width=3.5cm] (dkey) at (5.9, 1.45) {HW Keystore / Enclave\\$DKey$ Sign};
 
-\node[sec, minimum width=3.5cm] (sigs) at (1.5, 0.1) {$\mathit{Sig}_s + \mathit{Sig}_{\text{bind}}$ (TLS)};
-\node[sec, minimum width=3.4cm] (dsig) at (5.7, 0.1) {$\mathit{dSig}$ (binds $h_{\text{face}}, PK_s, H_{\text{int}}$)};
+\node[sec, minimum width=3.4cm] (sigs) at (1.45, 0.2) {$\mathit{Sig}_s + \mathit{Sig}_{\text{bind}}$ (TLS)};
+\node[sec, minimum width=3.5cm] (dsig) at (5.9, 0.2) {$\mathit{dSig}$ ($h_{\text{face}}, PK_s, H_{\text{int}}$)};
 
 \draw[arr] (ble.south) -- (pxk2.north west);
 \draw[arr] (face.south) -- (pxk2.north east);
@@ -66,15 +66,16 @@ where $d_8 \in \{0:\text{confirmed},\, 1:\text{late},\, 2:\text{invalid}\}$ and 
 \draw[arr] (pxk2.south) -- (sigs.north);
 \draw[arr] (dkey.south) -- (dsig.north);
 
-\node[blk, fill=white, minimum width=2.6cm] (wire) at (9.7, 1.45) {\code{POST /prove}\\+ Chain + $v_{\text{face}}$};
-\draw[arr] (sigs.east) -| (8.0, 0.78) |- (wire.west);
-\draw[arr] (dsig.east) -| (8.0, 0.78);
+\node[blk, fill=white, minimum width=2.5cm] (wire) at (10.0, 1.45) {\code{POST /prove}\\+ Chain + $v_{\text{face}}$};
+\draw[arr] (sigs.south) -- (1.45, -0.45) -| (8.2, 1.45) -- (wire.west);
+\draw[thick, color=NavyPrimary] (dsig.east) -- (8.2, 0.2);
+\fill[NavyPrimary] (8.2, 0.2) circle (1.5pt);
 
-\node[font=\bfseries\scriptsize\color{NavyPrimary}] at (14.2, 3.85) {Professor Host (\code{VerifyWorker})};
-\node[sec, minimum width=5.0cm] (w1) at (14.2, 2.8) {1. Rate Limit \& \code{j..j-3} Window Check};
-\node[sec, minimum width=5.0cm] (w2) at (14.2, 1.9) {2. Verify $\mathit{Sig}_s$, $\mathit{Sig}_{\text{bind}}$, $\mathit{dSig}$, Pin $PK_s$};
-\node[sec, minimum width=5.0cm] (w3) at (14.2, 1.0) {3. RFC~5280 / CBOR Chain + $T_f, T_l$};
-\node[blk, minimum width=5.0cm] (w4) at (14.2, 0.1) {4. RAM Cosine Dup $\to$ Sign $\mathit{Sig}_{\text{ack}}$};
+\node[font=\bfseries\scriptsize\color{NavyPrimary}] at (14.5, 3.65) {Professor Host (\code{VerifyWorker})};
+\node[sec, minimum width=5.0cm] (w1) at (14.5, 2.72) {1. Rate Limit \& \code{j..j-3} Window Check};
+\node[sec, minimum width=5.0cm] (w2) at (14.5, 1.88) {2. Verify $\mathit{Sig}_s$, $\mathit{Sig}_{\text{bind}}$, $\mathit{dSig}$, Pin $PK_s$};
+\node[sec, minimum width=5.0cm] (w3) at (14.5, 1.04) {3. RFC~5280 / CBOR Chain + $T_f, T_l$};
+\node[blk, minimum width=5.0cm] (w4) at (14.5, 0.2) {4. RAM Cosine Dup $\to$ Sign $\mathit{Sig}_{\text{ack}}$};
 
 \draw[arr] (wire.east) -- (w2.west);
 \draw[arr] (w1.south) -- (w2.north);
@@ -93,5 +94,5 @@ Raw Ed25519 seeds are sealed under the OS keystore DEK into a 64-byte AES-256-GC
 
 \begin{enumerate}[leftmargin=1.4em]
     \item \textbf{Pure-Dart RFC~5280 Engine (\code{rkf50-leafSkip-factoryExpIgnore}):} Off-the-shelf Dart ASN.1 libraries applied a 1975 \code{UTCTime} pivot that corrupted Trustonic \code{1970} factory leaves into \code{2070} and rejected factory-expired OEM intermediates. Proximity matches Google's reference validator~\cite{android_attest}: RFC~5280~\cite{rfc5280} 50-cutoff decoding (\code{50--99}$\to$\code{1950--1999}), leaf index-0 date skipping, expired-intermediate forgiveness when bearing \code{serialNumber} OID \code{2.5.4.5} (while enforcing RKP/notBefore), official Google root DER/SPKI pinning (\code{audit\_attestation\_roots.py} over RSA 2019/2021/2022, EC CA1, RSA 2016 expiry flag), and \code{RootOfTrust} tag \code{704} boot telemetry (\code{1.3.6.1.4.1.11129.2.1.17}).
-    \item \textbf{Apple App Attest CBOR \& Pinning:} \code{app\_attest.dart} validates definite-length CBOR~\cite{apple_attest} chains and nonce OID \code{1.2.840.113635.100.8.2} against \code{JWKThumbprint(pk\_D)} up to Apple's Root CA (\code{1cb9823b...42c932}) within a 90-day window (\code{14\,d} grace). Online hydration caches \code{studentDirectory.pkS} (\code{force: true}) and \code{profDevices} (up to 8 keys), queuing new professors offline via \code{verifyQueuedProfEmails()}.
+    \item \textbf{Apple App Attest CBOR \& Pinning:} \code{app\_attest.dart} validates CBOR~\cite{apple_attest} chains and OID \code{1.2.840.113635.100.8.2} against \code{JWKThumbprint(pk\_D)} up to Apple's Root CA (\code{1cb9823b...42c932}) with 90-day validity (\code{14\,d} grace). Online hydration caches \code{studentDirectory.pkS} (\code{force: true}) and \code{profDevices} (up to 8 keys), queuing offline-seen professors via \code{verifyQueuedProfEmails()}.
 \end{enumerate}
